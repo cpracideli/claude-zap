@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
 import crypto from 'node:crypto';
+import vm from 'node:vm';
 import { spawn } from 'node:child_process';
 
 const dir = path.dirname(new URL(import.meta.url).pathname);
@@ -66,6 +67,7 @@ function upgradeWs(req, socket) {
 
 const cdpCommands = [];
 let browserWs = null;
+let lastPageEvalExpr = '';
 const mockCdp = http.createServer((req, res) => {
   if (req.url === '/json/version') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -114,6 +116,7 @@ mockCdp.on('upgrade', (req, socket) => {
     ws.onMessage((txt) => {
       const m = JSON.parse(txt);
       if (m.method === 'Runtime.evaluate') {
+        lastPageEvalExpr = String(m.params?.expression || '');
         ws.send(JSON.stringify({
           id: m.id,
           result: {
@@ -261,12 +264,12 @@ try {
     kind: 'type',
     x: 320,
     y: 240,
-    label: 'Password',
+    label: '999888',
     text: 'super-secret-value',
     sensitive: true,
   });
-  check('sensitive=true forces masked text',
-    cSens.status === 200 && cSens.body.sensitive === true && cSens.body.text === '••••••',
+  check('sensitive=true forces masked text and clears label when kind !== fill_login',
+    cSens.status === 200 && cSens.body.sensitive === true && cSens.body.text === '••••••' && cSens.body.label === '',
     cSens.body);
 
   // Move throttle (50ms)
@@ -359,29 +362,145 @@ try {
     && cdpEvs.some((e) => e.type === 'computer_cursor' && e.kind === 'navigate' && e.x === 640 && e.y === 56 && e.label === 'dashboard.example.com' && e.source === 'cdp'),
     cdpEvs);
 
-  // 9) POST /computer/open emits navigate cursor (source=open) + state
+  // 9) POST /computer/open emits navigate cursor (source=open) with host-only label (no query string) + state
   const preOpen = sse1.events.length;
-  await local('POST', '/computer/open', { url: 'https://docs.example.com/guide' });
+  await local('POST', '/computer/open', { url: 'https://docs.example.com/guide?token=secret123&otp=999' });
   await waitFor(() => sse1.events.slice(preOpen).some((e) => e.type === 'computer_cursor' && e.source === 'open'));
   const openEvs = sse1.events.slice(preOpen);
-  check('openComputerUrl emits navigate cursor (source=open) and state',
-    openEvs.some((e) => e.type === 'computer_cursor' && e.kind === 'navigate' && e.source === 'open')
-    && openEvs.some((e) => e.type === 'computer_state' && e.currentUrl === 'https://docs.example.com/guide'),
+  check('openComputerUrl emits navigate cursor (source=open) with host-only label and state',
+    openEvs.some((e) => e.type === 'computer_cursor' && e.kind === 'navigate' && e.source === 'open' && e.label === 'docs.example.com')
+    && openEvs.some((e) => e.type === 'computer_state' && e.currentUrl === 'https://docs.example.com/guide?token=secret123&otp=999'),
     openEvs);
 
-  // 10) fillComputerLogin emits masked fill_login + click on submit
+  // 10) fillComputerLogin emits masked fill_login + click on submit, and suppresses CDP telemetry in try/finally
   await admin('POST', '/secrets', { name: 'demo_login', username: 'caio@example.com', value: 'my-secret-pw', domain: 'https://app.example.com' });
   const preFill = sse1.events.length;
   const fillRes = await local('POST', '/computer/fill-login', { name: 'demo_login', submit: true });
   await waitFor(() => sse1.events.slice(preFill).some((e) => e.type === 'computer_cursor' && e.source === 'fill-login' && e.kind === 'click'));
   const fillEvs = sse1.events.slice(preFill);
-  check('fillComputerLogin returns ok and emits masked fill_login + submit click',
+  check('fillComputerLogin returns ok and emits masked fill_login (keeping safe labels) + submit click',
     fillRes.status === 200 && fillRes.body.ok === true
-    && fillEvs.filter((e) => e.type === 'computer_cursor' && e.kind === 'fill_login' && e.sensitive === true && e.text === '••••••' && e.source === 'fill-login').length === 2
+    && fillEvs.filter((e) => e.type === 'computer_cursor' && e.kind === 'fill_login' && e.sensitive === true && e.text === '••••••' && Boolean(e.label) && e.source === 'fill-login').length === 2
     && fillEvs.some((e) => e.type === 'computer_cursor' && e.kind === 'click' && e.x === 400 && e.y === 440 && e.source === 'fill-login'),
     { fillRes, fillEvs });
+  check('fillComputerLogin cdpEval wraps fill in __acpSuppressTelemetry try/finally',
+    lastPageEvalExpr.includes('window.__acpSuppressTelemetry = true; try {')
+    && lastPageEvalExpr.includes('} finally { window.__acpSuppressTelemetry = false; }'),
+    lastPageEvalExpr.slice(0, 120));
 
-  // 11) stopComputer emits stopped state
+  // 11) VM regression tests on real COMPUTER_TELEMETRY_SCRIPT (sensitive fields, contenteditable leak, suppression)
+  const addScriptCmd = cdpCommands.find((c) => c.method === 'Page.addScriptToEvaluateOnNewDocument');
+  const telemetrySource = addScriptCmd?.params?.source || '';
+  let fakeNow = 10000;
+  const vmReported = [];
+  const vmListeners = {};
+  const vmCtx = {
+    window: null,
+    document: { activeElement: null },
+    Date: { now: () => fakeNow },
+    Math, Number, String, Boolean, JSON, Set,
+  };
+  vmCtx.window = {
+    outerWidth: 1280, outerHeight: 800, innerWidth: 1280, innerHeight: 712, screenX: 0, screenY: 0,
+    __acpCursorReport: (s) => vmReported.push(JSON.parse(s)),
+    addEventListener: (t, fn) => { vmListeners[t] = fn; },
+  };
+  vm.runInNewContext(telemetrySource, vmCtx);
+  const sensCases = [
+    { desc: 'otp_code', name: 'otp_code', id: '' },
+    { desc: 'totpCode', name: 'totpCode', id: '' },
+    { desc: 'card_cvv', name: 'card_cvv', id: '' },
+    { desc: 'pin_code', name: 'pin_code', id: '' },
+    { desc: 'api_token', name: 'api_token', id: '' },
+    { desc: 'passphrase', name: 'passphrase', id: '' },
+    { desc: 'password', name: 'password', id: '' },
+    { desc: 'numeric maxlength=6', name: 'x', id: 'f', inputMode: 'numeric', maxLength: 6 },
+  ];
+  let leakedAny = false;
+  for (const tc of sensCases) {
+    fakeNow += 500;
+    let valueRead = false;
+    const el = {
+      nodeType: 1, type: 'text', name: tc.name, id: tc.id,
+      inputMode: tc.inputMode || '', maxLength: tc.maxLength || -1,
+      get value() { valueRead = true; return 'SECRET_999888'; },
+      getAttribute: (k) => (k === 'inputmode' ? (tc.inputMode || '') : k === 'maxlength' ? (tc.maxLength ? String(tc.maxLength) : '') : ''),
+      getBoundingClientRect: () => ({ left: 100, top: 100, width: 120, height: 30 }),
+    };
+    const before = vmReported.length;
+    vmListeners.input({ target: el });
+    const ev = vmReported[before];
+    if (valueRead || !ev || ev.sensitive !== true || ev.text !== '' || ev.label !== '') {
+      leakedAny = true;
+      check('sensitive field ' + tc.desc + ' masked without reading .value', false, { tc, valueRead, ev });
+    }
+  }
+  check('all sensitive field variants (otp_code, totpCode, card_cvv, pin_code, api_token, passphrase, password, numeric maxlength=6) detected without reading .value', !leakedAny);
+
+  // Contenteditable sensitive element must not leak innerText via labelOf or textContent
+  fakeNow += 500;
+  const ceEl = {
+    nodeType: 1, id: 'otp', name: '', isContentEditable: true,
+    innerText: '999888', textContent: '999888',
+    getAttribute: () => '',
+    getBoundingClientRect: () => ({ left: 200, top: 200, width: 120, height: 30 }),
+  };
+  const preCe = vmReported.length;
+  vmListeners.input({ target: ceEl });
+  vmCtx.document.activeElement = ceEl;
+  vmListeners.keydown({ key: 'Enter', ctrlKey: false, metaKey: false, altKey: false, shiftKey: false, target: ceEl });
+  vmListeners.pointerdown({ type: 'pointerdown', clientX: 220, clientY: 210, button: 0, target: ceEl });
+  const ceEvs = vmReported.slice(preCe);
+  check('contenteditable #otp leaks neither text nor label on input/keydown/click',
+    ceEvs.length === 3
+    && ceEvs.every((e) => e.sensitive === true && (e.text === '' || e.text === undefined) && e.label === ''),
+    ceEvs);
+
+  // __acpSuppressTelemetry suppresses input, keydown and pointerdown, and fillComputerLogin clears it in finally
+  fakeNow += 500;
+  vmCtx.window.__acpSuppressTelemetry = true;
+  const preSup = vmReported.length;
+  const plainEl = {
+    nodeType: 1, type: 'text', name: 'username', id: 'u1', value: 'caio@example.com',
+    getAttribute: () => '',
+    getBoundingClientRect: () => ({ left: 50, top: 50, width: 100, height: 24 }),
+  };
+  vmCtx.document.activeElement = plainEl;
+  vmListeners.input({ target: plainEl });
+  vmListeners.keydown({ key: 'Enter', ctrlKey: false, metaKey: false, altKey: false, shiftKey: false, target: plainEl });
+  vmListeners.pointerdown({ type: 'pointerdown', clientX: 60, clientY: 60, button: 0, target: plainEl });
+  const supCount = vmReported.length - preSup;
+  vmCtx.window.__acpSuppressTelemetry = false;
+  fakeNow += 500;
+  vmListeners.input({ target: plainEl });
+  check('__acpSuppressTelemetry suppresses input/keydown/click and resumes when cleared',
+    supCount === 0 && vmReported.length === preSup + 1 && vmReported.at(-1).text === 'caio@example.com',
+    { supCount, last: vmReported.at(-1) });
+
+  // Execute the real fillComputerLogin cdpEval expression in a fake DOM to confirm flag is true during dispatchEvent and false after
+  let flagDuringInput = null;
+  const mkInput = (type, name) => ({
+    type, name, offsetParent: {}, disabled: false, value: '',
+    getBoundingClientRect: () => ({ left: 10, top: 10, width: 100, height: 20 }),
+    dispatchEvent: (e) => { if (e.type === 'input') flagDuringInput = fillCtx.window.__acpSuppressTelemetry; },
+    closest: () => null,
+  });
+  const fakePass = mkInput('password', 'password');
+  const fakeUser = mkInput('email', 'email');
+  const fillCtx = {
+    window: { outerWidth: 1280, outerHeight: 800, innerWidth: 1280, innerHeight: 712, screenX: 0, screenY: 0, __acpSuppressTelemetry: false },
+    document: { querySelectorAll: (sel) => (sel.includes('password') ? [fakePass] : sel.includes('email') ? [fakeUser] : []) },
+    HTMLInputElement: { prototype: {} },
+    Event: function (t) { this.type = t; },
+    location: { origin: 'https://app.example.com' },
+    Math, Object, Boolean,
+  };
+  const evalOut = vm.runInNewContext(lastPageEvalExpr, fillCtx);
+  check('fillComputerLogin sets __acpSuppressTelemetry=true during input dispatch and resets to false in finally',
+    evalOut.ok === true && flagDuringInput === true && fillCtx.window.__acpSuppressTelemetry === false,
+    { evalOut, flagDuringInput, after: fillCtx.window.__acpSuppressTelemetry });
+
+  // 12) stopComputer emits stopped state
   const preStop = sse1.events.length;
   await local('POST', '/computer/stop');
   await waitFor(() => sse1.events.slice(preStop).some((e) => e.type === 'computer_state' && e.status === 'stopped'));

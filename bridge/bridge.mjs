@@ -4756,7 +4756,7 @@ function emitComputerCursor(ev) {
   const y = Math.min(h, Math.max(0, Math.round(Number(raw.y) || 0)));
   const sensitive = Boolean(raw.sensitive);
   const text = sensitive ? '••••••' : (raw.text != null ? String(raw.text).slice(0, 32) : '');
-  const label = String(raw.label || '').replace(/\s+/g, ' ').trim().slice(0, 40);
+  const label = (sensitive && kind !== 'fill_login') ? '' : String(raw.label || '').replace(/\s+/g, ' ').trim().slice(0, 40);
   const button = raw.button != null ? String(raw.button).slice(0, 16) : '';
   const deltaY = Number.isFinite(Number(raw.deltaY)) ? Math.round(Number(raw.deltaY)) : 0;
   const meta = activeBotMeta();
@@ -4816,14 +4816,21 @@ const COMPUTER_TELEMETRY_SCRIPT = [
   '      return toScreen(r.left + Math.min(r.width * 0.5, 160), r.top + r.height * 0.5);',
   '    } catch { return toScreen(640, 400); }',
   '  };',
-  '  const SENS_RE = /\\b(pass|senha|pwd|secret|token|otp|totp|2fa|cvv|cvc|pin)\\b/i;',
+  '  const SENS_RE = /\\b(pass|password|passphrase|passwd|senha|pwd|secret|token|otp|totp|mfa|2fa|cvv|cvc|cvv2|pin|one time)\\b/i;',
   '  const isSensitiveEl = (el) => {',
   '    if (!el || el.nodeType !== 1) return false;',
   '    if (String(el.type || "").toLowerCase() === "password") return true;',
   '    const ac = String((el.getAttribute && el.getAttribute("autocomplete")) || "").toLowerCase();',
   '    if (ac.includes("password") || ac.includes("one-time-code") || ac.includes("cc-")) return true;',
   '    const hay = [el.name || "", el.id || "", (el.getAttribute && el.getAttribute("placeholder")) || "", (el.getAttribute && el.getAttribute("aria-label")) || ""].join(" ");',
-  '    return SENS_RE.test(hay);',
+  '    const norm = hay.replace(/([a-z])([A-Z])/g, function (_, a, b) { return a + " " + b; }).replace(/[_\\-.]+/g, " ");',
+  '    if (SENS_RE.test(norm)) return true;',
+  '    const im = String(el.inputMode || (el.getAttribute && el.getAttribute("inputmode")) || "").toLowerCase();',
+  '    if (im === "numeric") {',
+  '      const ml = Number(el.maxLength > 0 ? el.maxLength : ((el.getAttribute && el.getAttribute("maxlength")) || 0));',
+  '      if (/\\bcode\\b/i.test(norm) || (ml > 0 && ml <= 8)) return true;',
+  '    }',
+  '    return false;',
   '  };',
   '  const labelOf = (el) => {',
   '    let cur = el;',
@@ -4842,13 +4849,17 @@ const COMPUTER_TELEMETRY_SCRIPT = [
   '    report({ kind: "move", x: pt.x, y: pt.y });',
   '  };',
   '  const onDown = (e) => {',
+  '    if (window.__acpSuppressTelemetry) return;',
   '    const now = Date.now(); if (e.type === "mousedown" && now - lastDown < 40) return; lastDown = now;',
   '    const pt = toScreen(e.clientX, e.clientY);',
-  '    report({ kind: "click", x: pt.x, y: pt.y, button: btnName(e.button), label: labelOf(e.target) });',
+  '    const sens = isSensitiveEl(e.target);',
+  '    report({ kind: "click", x: pt.x, y: pt.y, button: btnName(e.button), label: sens ? "" : labelOf(e.target), sensitive: sens });',
   '  };',
   '  const onDbl = (e) => {',
+  '    if (window.__acpSuppressTelemetry) return;',
   '    const pt = toScreen(e.clientX, e.clientY);',
-  '    report({ kind: "dblclick", x: pt.x, y: pt.y, button: btnName(e.button), label: labelOf(e.target) });',
+  '    const sens = isSensitiveEl(e.target);',
+  '    report({ kind: "dblclick", x: pt.x, y: pt.y, button: btnName(e.button), label: sens ? "" : labelOf(e.target), sensitive: sens });',
   '  };',
   '  const onWheel = (e) => {',
   '    const now = Date.now(); if (now - lastWheel < 120) return; lastWheel = now;',
@@ -4856,6 +4867,7 @@ const COMPUTER_TELEMETRY_SCRIPT = [
   '    report({ kind: "scroll", x: pt.x, y: pt.y, deltaY: Math.round(e.deltaY || 0) });',
   '  };',
   '  const onInput = (e) => {',
+  '    if (window.__acpSuppressTelemetry) return;',
   '    const now = Date.now(); if (now - lastInput < 120) return; lastInput = now;',
   '    const el = e.target;',
   '    const pt = elCoords(el);',
@@ -4865,10 +4877,11 @@ const COMPUTER_TELEMETRY_SCRIPT = [
   '      const v = typeof el.value === "string" ? el.value : (el && el.isContentEditable ? String(el.textContent || "") : "");',
   '      text = v.slice(-32);',
   '    }',
-  '    report({ kind: "type", x: pt.x, y: pt.y, label: labelOf(el), text, sensitive: sens });',
+  '    report({ kind: "type", x: pt.x, y: pt.y, label: sens ? "" : labelOf(el), text, sensitive: sens });',
   '  };',
   '  const SPEC = new Set(["Enter", "Escape", "Tab", "Backspace", "Delete", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown"]);',
   '  const onKey = (e) => {',
+  '    if (window.__acpSuppressTelemetry) return;',
   '    const k = String(e.key || "");',
   '    const hasMod = Boolean(e.ctrlKey || e.metaKey);',
   '    if (!SPEC.has(k) && !hasMod) return;',
@@ -4877,7 +4890,7 @@ const COMPUTER_TELEMETRY_SCRIPT = [
   '    const pt = elCoords(el);',
   '    const sens = isSensitiveEl(el);',
   '    const combo = (e.ctrlKey ? "Ctrl+" : "") + (e.metaKey ? "Meta+" : "") + (e.altKey ? "Alt+" : "") + (e.shiftKey && k.length > 1 ? "Shift+" : "") + k;',
-  '    report({ kind: "key", x: pt.x, y: pt.y, text: sens ? "" : combo.slice(0, 32), label: labelOf(el), sensitive: sens });',
+  '    report({ kind: "key", x: pt.x, y: pt.y, text: sens ? "" : combo.slice(0, 32), label: sens ? "" : labelOf(el), sensitive: sens });',
   '  };',
   '  const opts = { capture: true, passive: true };',
   '  window.addEventListener("pointermove", onMove, opts);',
@@ -5176,15 +5189,17 @@ function stopComputer() {
 async function openComputerUrl(url) {
   const target = String(url || '').trim();
   if (!/^https?:\/\//i.test(target)) throw new Error('URL deve começar com http:// ou https://');
+  let openHost = target;
+  try { openHost = new URL(target).host || target; } catch {}
   if (computer.status !== 'running') {
     const st = await startComputer(target);
-    emitComputerCursor({ kind: 'navigate', x: 640, y: 56, label: target, source: 'open' });
+    emitComputerCursor({ kind: 'navigate', x: 640, y: 56, label: openHost, source: 'open' });
     return st;
   }
   computer.lastActivity = Date.now();
   computer.currentUrl = target;
   emitComputerState();
-  emitComputerCursor({ kind: 'navigate', x: 640, y: 56, label: target, source: 'open' });
+  emitComputerCursor({ kind: 'navigate', x: 640, y: 56, label: openHost, source: 'open' });
   // Open tab via Chromium CDP if available, otherwise launch a new Chromium window with the same profile.
   try {
     const r = await fetch('http://127.0.0.1:' + COMPUTER_CDP_PORT + '/json/new?' + encodeURIComponent(target), { method: 'PUT', signal: AbortSignal.timeout(4000) });
@@ -5441,7 +5456,7 @@ async function fillComputerLogin(b) {
   }
   const totp = s.totpSecret ? generateTotp(s.totpSecret) : '';
   const payload = JSON.stringify({ u: s.username || '', p: s.value || '', otp: totp, submit: Boolean(b.submit) });
-  const expr = '((d) => { const pt = (el) => { if (!el || typeof el.getBoundingClientRect !== "function") return null; const r = el.getBoundingClientRect(); const chromeY = Math.max(0, (window.outerHeight || 0) - (window.innerHeight || 0)); const chromeX = Math.max(0, Math.round(((window.outerWidth || 0) - (window.innerWidth || 0)) / 2)); return { x: Math.round((window.screenX || 0) + chromeX + r.left + r.width * 0.5), y: Math.round((window.screenY || 0) + chromeY + r.top + r.height * 0.5) }; }; const set = (el, v) => { if (!el || !v) return false; const proto = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value"); if (proto && proto.set) proto.set.call(el, v); else el.value = v; el.dispatchEvent(new Event("input", { bubbles: true })); el.dispatchEvent(new Event("change", { bubbles: true })); return true; }; const vis = (el) => el && el.offsetParent !== null && !el.disabled; const pass = [...document.querySelectorAll("input[type=password]")].find(vis); const user = [...document.querySelectorAll("input[type=email],input[name*=user i],input[name*=email i],input[name*=login i],input[autocomplete=username],input[type=text]")].find((el) => vis(el) && el !== pass); const otp = [...document.querySelectorAll("input[autocomplete=one-time-code],input[name*=otp i],input[name*=totp i],input[name*=code i],input[name*=token i],input[inputmode=numeric]")].find((el) => vis(el) && el !== user && el !== pass); const filled = { username: set(user, d.u), password: set(pass, d.p), totp: set(otp, d.otp) }; const coords = { username: filled.username ? pt(user) : null, password: filled.password ? pt(pass) : null, totp: filled.totp ? pt(otp) : null, submit: null }; let submitted = false; if (d.submit && (pass || otp)) { const form = (pass || otp).closest("form"); const btn = form && form.querySelector("button[type=submit],input[type=submit]"); coords.submit = pt(btn || form); if (btn) { btn.click(); submitted = true; } else if (form) { form.requestSubmit(); submitted = true; } } return { ok: Boolean(filled.username || filled.password || filled.totp), filled, coords, submitted, url: location.origin }; })(' + payload + ')';
+  const expr = '((d) => { window.__acpSuppressTelemetry = true; try { const pt = (el) => { if (!el || typeof el.getBoundingClientRect !== "function") return null; const r = el.getBoundingClientRect(); const chromeY = Math.max(0, (window.outerHeight || 0) - (window.innerHeight || 0)); const chromeX = Math.max(0, Math.round(((window.outerWidth || 0) - (window.innerWidth || 0)) / 2)); return { x: Math.round((window.screenX || 0) + chromeX + r.left + r.width * 0.5), y: Math.round((window.screenY || 0) + chromeY + r.top + r.height * 0.5) }; }; const set = (el, v) => { if (!el || !v) return false; const proto = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value"); if (proto && proto.set) proto.set.call(el, v); else el.value = v; el.dispatchEvent(new Event("input", { bubbles: true })); el.dispatchEvent(new Event("change", { bubbles: true })); return true; }; const vis = (el) => el && el.offsetParent !== null && !el.disabled; const pass = [...document.querySelectorAll("input[type=password]")].find(vis); const user = [...document.querySelectorAll("input[type=email],input[name*=user i],input[name*=email i],input[name*=login i],input[autocomplete=username],input[type=text]")].find((el) => vis(el) && el !== pass); const otp = [...document.querySelectorAll("input[autocomplete=one-time-code],input[name*=otp i],input[name*=totp i],input[name*=code i],input[name*=token i],input[inputmode=numeric]")].find((el) => vis(el) && el !== user && el !== pass); const filled = { username: set(user, d.u), password: set(pass, d.p), totp: set(otp, d.otp) }; const coords = { username: filled.username ? pt(user) : null, password: filled.password ? pt(pass) : null, totp: filled.totp ? pt(otp) : null, submit: null }; let submitted = false; if (d.submit && (pass || otp)) { const form = (pass || otp).closest("form"); const btn = form && form.querySelector("button[type=submit],input[type=submit]"); coords.submit = pt(btn || form); if (btn) { btn.click(); submitted = true; } else if (form) { form.requestSubmit(); submitted = true; } } return { ok: Boolean(filled.username || filled.password || filled.totp), filled, coords, submitted, url: location.origin }; } finally { window.__acpSuppressTelemetry = false; } })(' + payload + ')';
   const result = await cdpEval(page.webSocketDebuggerUrl, expr);
   const filled = (result && result.filled) || {};
   const coords = (result && result.coords) || {};
