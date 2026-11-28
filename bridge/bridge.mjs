@@ -763,8 +763,8 @@ function systemPrompt(chatId, bot, providerHint = 'claude') {
             : '',
     'Você roda como o usuário node, mas tem sudo SEM senha: pode instalar o que precisar sem pedir permissão (sudo apt-get install -y ..., pip, npm, npx). O sistema de arquivos fora de /home/node é recriado em redeploys: para um pacote apt sobreviver, acrescente o nome dele (um por linha) em /home/node/.apt-packages; tudo em /home/node (inclusive ~/.cache/ms-playwright) já é persistente.',
     isClaude
-      ? 'Navegador: para Playwright, instale com "npx playwright install --with-deps chromium" e configure o MCP com o Chromium (ex.: claude mcp add -s user playwright -- npx @playwright/mcp@latest --browser chromium --headless --no-sandbox). Não há tela: use sempre headless.'
-      : 'Navegador: para Playwright, use Chromium sempre em modo headless (--headless --no-sandbox).',
+      ? 'Navegador: o MCP playwright já usa o Computador ao Vivo via CDP (:9222, proxy /computer/cdp), mostrando suas ações na tela; scripts Playwright avulsos e testes de QA continuam usando Chromium em modo headless (--headless --no-sandbox).'
+      : 'Navegador: o MCP playwright usa o Computador ao Vivo via CDP (:9222, proxy /computer/cdp); para scripts Playwright avulsos/QA, use Chromium em modo headless (--headless --no-sandbox).',
     'Não peça confirmação para instalar ou configurar ferramentas: o usuário autorizou. Faça e reporte o resultado.',
     'AGENDAMENTOS: quando o usuário pedir algo recorrente ou para um horário futuro ("todo dia às 8h me mande...", "me lembre amanhã às 15h..."), crie um agendamento na ponte. Não use cron do sistema nem o agendador do Claude Code.',
     '  Recorrente (cron de 5 campos: minuto hora dia mês dia-da-semana, no fuso ' + TZ + '): curl -s -X POST http://127.0.0.1:' + PORT + '/schedules -H "Content-Type: application/json" -d \'{"chatId":"' + chatId + '","cron":"0 8 * * *","description":"resumo curto","prompt":"instrução completa e autossuficiente do que fazer e enviar"}\'',
@@ -4675,6 +4675,8 @@ const COMPUTER_DISPLAY = env.COMPUTER_DISPLAY || ':99';
 const COMPUTER_VNC_PORT = Number(env.COMPUTER_VNC_PORT || 5999);
 const COMPUTER_WS_PORT = Number(env.COMPUTER_WS_PORT || 6080);
 const COMPUTER_CDP_PORT = Number(env.COMPUTER_CDP_PORT || 9222);
+const COMPUTER_SCREEN_W = 1280;
+const COMPUTER_SCREEN_H = 800;
 const COMPUTER_PROFILE = path.join(DATA_DIR, 'computer-profile');
 const COMPUTER_IDLE_MS = Number(env.COMPUTER_IDLE_MINUTES || 30) * 60000;
 const NOVNC_DIR = '/usr/share/novnc';
@@ -4687,6 +4689,331 @@ const computer = {
   procs: {},
   needsHuman: { active: false, reason: '', url: '', chatId: '', at: '', action: '', promise: null, resolve: null },
 };
+const computerSseClients = new Set();
+const computerCursorState = {
+  lastCursor: null,
+  lastMoveAt: 0,
+  lastScrollAt: 0,
+  lastActivityTouchAt: 0,
+};
+const computerCdp = {
+  ws: null,
+  connecting: false,
+  reconnectTimer: null,
+  backoffMs: 1000,
+  seq: 0,
+  sessions: new Set(),
+  stopping: false,
+};
+let computerCdpReadyPromise = null;
+const COMPUTER_CURSOR_KINDS = new Set(['move', 'click', 'dblclick', 'type', 'key', 'scroll', 'navigate', 'fill_login', 'hide']);
+const COMPUTER_CURSOR_SOURCES = new Set(['cdp', 'fill-login', 'open', 'api']);
+function activeBotMeta() {
+  let latest = null;
+  let latestChatId = '';
+  for (const [cid, entry] of running.entries()) {
+    if (!latest || (entry && entry.started > latest.started)) {
+      latest = entry;
+      latestChatId = cid;
+    }
+  }
+  let botId = (latest && latest.bot) || (latestChatId && chats[latestChatId] && chats[latestChatId].bot) || DEFAULT_BOT;
+  if (!bots[botId]) botId = DEFAULT_BOT;
+  const bObj = bots[botId];
+  return { botId, botName: bObj ? botLabel(bObj) : botId };
+}
+function computerSseBroadcast(ev) {
+  for (const write of computerSseClients) {
+    try { write(ev); } catch {}
+  }
+}
+function emitComputerState() {
+  const nh = computer.needsHuman;
+  computerSseBroadcast({
+    type: 'computer_state',
+    status: computer.status,
+    control: computer.control,
+    currentUrl: computer.currentUrl,
+    needsHuman: { active: Boolean(nh.active), reason: nh.reason || '', url: nh.url || '', chatId: nh.chatId || '', at: nh.at || '' },
+    ts: Date.now(),
+  });
+}
+function emitComputerCursor(ev) {
+  const raw = ev && typeof ev === 'object' ? ev : {};
+  const kind = COMPUTER_CURSOR_KINDS.has(raw.kind) ? raw.kind : 'move';
+  if (computer.control === 'human' && kind !== 'hide') return null;
+  const now = Date.now();
+  if (kind === 'move') {
+    if (now - computerCursorState.lastMoveAt < 50) return null;
+    computerCursorState.lastMoveAt = now;
+  } else if (kind === 'scroll') {
+    if (now - computerCursorState.lastScrollAt < 120) return null;
+    computerCursorState.lastScrollAt = now;
+  }
+  const w = COMPUTER_SCREEN_W;
+  const h = COMPUTER_SCREEN_H;
+  const x = Math.min(w, Math.max(0, Math.round(Number(raw.x) || 0)));
+  const y = Math.min(h, Math.max(0, Math.round(Number(raw.y) || 0)));
+  const sensitive = Boolean(raw.sensitive);
+  const text = sensitive ? '••••••' : (raw.text != null ? String(raw.text).slice(0, 32) : '');
+  const label = String(raw.label || '').replace(/\s+/g, ' ').trim().slice(0, 40);
+  const button = raw.button != null ? String(raw.button).slice(0, 16) : '';
+  const deltaY = Number.isFinite(Number(raw.deltaY)) ? Math.round(Number(raw.deltaY)) : 0;
+  const meta = activeBotMeta();
+  const botId = raw.botId && bots[raw.botId] ? raw.botId : meta.botId;
+  const botName = raw.botName ? String(raw.botName).slice(0, 60) : (bots[botId] ? botLabel(bots[botId]) : meta.botName);
+  const source = COMPUTER_CURSOR_SOURCES.has(raw.source) ? raw.source : 'api';
+  const payload = {
+    type: 'computer_cursor',
+    kind,
+    x,
+    y,
+    w,
+    h,
+    button,
+    label,
+    text,
+    deltaY,
+    sensitive,
+    botId,
+    botName,
+    source,
+    ts: now,
+  };
+  if (kind === 'hide') computerCursorState.lastCursor = null;
+  else computerCursorState.lastCursor = payload;
+  computerSseBroadcast(payload);
+  return payload;
+}
+function emitComputerCursorHide() {
+  computerCursorState.lastCursor = null;
+  const payload = {
+    type: 'computer_cursor',
+    kind: 'hide',
+    x: 0,
+    y: 0,
+    w: COMPUTER_SCREEN_W,
+    h: COMPUTER_SCREEN_H,
+    ts: Date.now(),
+  };
+  computerSseBroadcast(payload);
+  return payload;
+}
+const COMPUTER_TELEMETRY_SCRIPT = [
+  '(function () {',
+  '  if (window.__acpTelemetryInstalled) return;',
+  '  window.__acpTelemetryInstalled = true;',
+  '  const report = (obj) => { try { if (typeof window.__acpCursorReport === "function") window.__acpCursorReport(JSON.stringify(obj)); } catch {} };',
+  '  const toScreen = (cx, cy) => {',
+  '    const chromeY = Math.max(0, (window.outerHeight || 0) - (window.innerHeight || 0));',
+  '    const chromeX = Math.max(0, Math.round(((window.outerWidth || 0) - (window.innerWidth || 0)) / 2));',
+  '    return { x: Math.round((window.screenX || 0) + chromeX + (Number(cx) || 0)), y: Math.round((window.screenY || 0) + chromeY + (Number(cy) || 0)) };',
+  '  };',
+  '  const elCoords = (el) => {',
+  '    try {',
+  '      if (!el || typeof el.getBoundingClientRect !== "function") return toScreen(640, 400);',
+  '      const r = el.getBoundingClientRect();',
+  '      return toScreen(r.left + Math.min(r.width * 0.5, 160), r.top + r.height * 0.5);',
+  '    } catch { return toScreen(640, 400); }',
+  '  };',
+  '  const SENS_RE = /\\b(pass|senha|pwd|secret|token|otp|totp|2fa|cvv|cvc|pin)\\b/i;',
+  '  const isSensitiveEl = (el) => {',
+  '    if (!el || el.nodeType !== 1) return false;',
+  '    if (String(el.type || "").toLowerCase() === "password") return true;',
+  '    const ac = String((el.getAttribute && el.getAttribute("autocomplete")) || "").toLowerCase();',
+  '    if (ac.includes("password") || ac.includes("one-time-code") || ac.includes("cc-")) return true;',
+  '    const hay = [el.name || "", el.id || "", (el.getAttribute && el.getAttribute("placeholder")) || "", (el.getAttribute && el.getAttribute("aria-label")) || ""].join(" ");',
+  '    return SENS_RE.test(hay);',
+  '  };',
+  '  const labelOf = (el) => {',
+  '    let cur = el;',
+  '    for (let i = 0; i < 4 && cur && cur.nodeType === 1; i++, cur = cur.parentElement) {',
+  '      const s = (cur.getAttribute && (cur.getAttribute("aria-label") || cur.getAttribute("title") || cur.getAttribute("placeholder") || cur.getAttribute("alt"))) || (typeof cur.innerText === "string" ? cur.innerText : "") || "";',
+  '      const clean = String(s).replace(/\\s+/g, " ").trim();',
+  '      if (clean) return clean.slice(0, 40);',
+  '    }',
+  '    return "";',
+  '  };',
+  '  const btnName = (b) => (b === 2 ? "right" : b === 1 ? "middle" : "left");',
+  '  let lastMove = 0, lastWheel = 0, lastInput = 0, lastDown = 0;',
+  '  const onMove = (e) => {',
+  '    const now = Date.now(); if (now - lastMove < 55) return; lastMove = now;',
+  '    const pt = toScreen(e.clientX, e.clientY);',
+  '    report({ kind: "move", x: pt.x, y: pt.y });',
+  '  };',
+  '  const onDown = (e) => {',
+  '    const now = Date.now(); if (e.type === "mousedown" && now - lastDown < 40) return; lastDown = now;',
+  '    const pt = toScreen(e.clientX, e.clientY);',
+  '    report({ kind: "click", x: pt.x, y: pt.y, button: btnName(e.button), label: labelOf(e.target) });',
+  '  };',
+  '  const onDbl = (e) => {',
+  '    const pt = toScreen(e.clientX, e.clientY);',
+  '    report({ kind: "dblclick", x: pt.x, y: pt.y, button: btnName(e.button), label: labelOf(e.target) });',
+  '  };',
+  '  const onWheel = (e) => {',
+  '    const now = Date.now(); if (now - lastWheel < 120) return; lastWheel = now;',
+  '    const pt = toScreen(e.clientX, e.clientY);',
+  '    report({ kind: "scroll", x: pt.x, y: pt.y, deltaY: Math.round(e.deltaY || 0) });',
+  '  };',
+  '  const onInput = (e) => {',
+  '    const now = Date.now(); if (now - lastInput < 120) return; lastInput = now;',
+  '    const el = e.target;',
+  '    const pt = elCoords(el);',
+  '    const sens = isSensitiveEl(el);',
+  '    let text = "";',
+  '    if (!sens) {',
+  '      const v = typeof el.value === "string" ? el.value : (el && el.isContentEditable ? String(el.textContent || "") : "");',
+  '      text = v.slice(-32);',
+  '    }',
+  '    report({ kind: "type", x: pt.x, y: pt.y, label: labelOf(el), text, sensitive: sens });',
+  '  };',
+  '  const SPEC = new Set(["Enter", "Escape", "Tab", "Backspace", "Delete", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown"]);',
+  '  const onKey = (e) => {',
+  '    const k = String(e.key || "");',
+  '    const hasMod = Boolean(e.ctrlKey || e.metaKey);',
+  '    if (!SPEC.has(k) && !hasMod) return;',
+  '    if (k === "Control" || k === "Meta" || k === "Shift" || k === "Alt") return;',
+  '    const el = document.activeElement || e.target;',
+  '    const pt = elCoords(el);',
+  '    const sens = isSensitiveEl(el);',
+  '    const combo = (e.ctrlKey ? "Ctrl+" : "") + (e.metaKey ? "Meta+" : "") + (e.altKey ? "Alt+" : "") + (e.shiftKey && k.length > 1 ? "Shift+" : "") + k;',
+  '    report({ kind: "key", x: pt.x, y: pt.y, text: sens ? "" : combo.slice(0, 32), label: labelOf(el), sensitive: sens });',
+  '  };',
+  '  const opts = { capture: true, passive: true };',
+  '  window.addEventListener("pointermove", onMove, opts);',
+  '  window.addEventListener("mousemove", onMove, opts);',
+  '  window.addEventListener("pointerdown", onDown, opts);',
+  '  window.addEventListener("mousedown", onDown, opts);',
+  '  window.addEventListener("dblclick", onDbl, opts);',
+  '  window.addEventListener("wheel", onWheel, opts);',
+  '  window.addEventListener("input", onInput, opts);',
+  '  window.addEventListener("keydown", onKey, opts);',
+  '})();',
+].join('\n');
+function cdpSend(method, params = {}, sessionId = '') {
+  const ws = computerCdp.ws;
+  if (!ws || ws.readyState !== 1) return 0;
+  const id = ++computerCdp.seq;
+  const msg = { id, method, params };
+  if (sessionId) msg.sessionId = sessionId;
+  try { ws.send(JSON.stringify(msg)); } catch {}
+  return id;
+}
+function attachCdpPageSession(sid) {
+  if (!sid || computerCdp.sessions.has(sid)) return;
+  computerCdp.sessions.add(sid);
+  cdpSend('Page.enable', {}, sid);
+  cdpSend('Runtime.enable', {}, sid);
+  cdpSend('Runtime.addBinding', { name: '__acpCursorReport' }, sid);
+  cdpSend('Page.addScriptToEvaluateOnNewDocument', { source: COMPUTER_TELEMETRY_SCRIPT }, sid);
+  cdpSend('Runtime.evaluate', { expression: COMPUTER_TELEMETRY_SCRIPT, silent: true }, sid);
+}
+function scheduleComputerCdpReconnect() {
+  if (computerCdp.stopping || computer.status !== 'running' || computerCdp.reconnectTimer) return;
+  const delay = computerCdp.backoffMs;
+  computerCdp.backoffMs = Math.min(3000, Math.round(computerCdp.backoffMs * 1.5));
+  computerCdp.reconnectTimer = setTimeout(() => {
+    computerCdp.reconnectTimer = null;
+    if (!computerCdp.stopping && computer.status === 'running') ensureComputerCdpWatcher();
+  }, delay);
+  if (computerCdp.reconnectTimer.unref) computerCdp.reconnectTimer.unref();
+}
+function stopComputerCdpWatcher() {
+  computerCdp.stopping = true;
+  if (computerCdp.reconnectTimer) { clearTimeout(computerCdp.reconnectTimer); computerCdp.reconnectTimer = null; }
+  const ws = computerCdp.ws;
+  computerCdp.ws = null;
+  computerCdp.connecting = false;
+  computerCdp.backoffMs = 1000;
+  computerCdp.sessions.clear();
+  if (ws) { try { ws.close(); } catch {} }
+}
+async function probeComputerCdpVersion(timeoutMs = 2000) {
+  const r = await fetch('http://127.0.0.1:' + COMPUTER_CDP_PORT + '/json/version', { signal: AbortSignal.timeout(timeoutMs) });
+  if (!r.ok) throw new Error('CDP HTTP ' + r.status);
+  const j = await r.json();
+  if (!j || !j.webSocketDebuggerUrl) throw new Error('CDP sem webSocketDebuggerUrl');
+  return j;
+}
+async function ensureComputerCdpWatcher() {
+  if (computer.status !== 'running') return;
+  computerCdp.stopping = false;
+  if (computerCdp.ws && (computerCdp.ws.readyState === 0 || computerCdp.ws.readyState === 1)) return;
+  if (computerCdp.connecting) return;
+  if (computerCdp.reconnectTimer) { clearTimeout(computerCdp.reconnectTimer); computerCdp.reconnectTimer = null; }
+  computerCdp.connecting = true;
+  let wsUrl = '';
+  try {
+    const info = await probeComputerCdpVersion(2000);
+    wsUrl = info.webSocketDebuggerUrl;
+  } catch {
+    computerCdp.connecting = false;
+    scheduleComputerCdpReconnect();
+    return;
+  }
+  if (computerCdp.stopping || computer.status !== 'running') { computerCdp.connecting = false; return; }
+  try {
+    const ws = new WebSocket(wsUrl);
+    computerCdp.ws = ws;
+    ws.addEventListener('open', () => {
+      if (computerCdp.ws !== ws) return;
+      computerCdp.connecting = false;
+      computerCdp.backoffMs = 1000;
+      computerCdp.sessions.clear();
+      cdpSend('Target.setDiscoverTargets', { discover: true });
+      cdpSend('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true });
+    });
+    ws.addEventListener('message', (ev) => {
+      if (computerCdp.ws !== ws) return;
+      let msg;
+      try { msg = JSON.parse(String(ev.data || '{}')); } catch { return; }
+      if (msg.method === 'Target.attachedToTarget') {
+        const p = msg.params || {};
+        const ti = p.targetInfo || {};
+        const url = String(ti.url || '');
+        if (p.sessionId && ti.type === 'page' && !url.startsWith('devtools://') && !url.startsWith('chrome://')) {
+          attachCdpPageSession(p.sessionId);
+        }
+      } else if (msg.method === 'Target.detachedFromTarget') {
+        if (msg.params && msg.params.sessionId) computerCdp.sessions.delete(msg.params.sessionId);
+      } else if (msg.method === 'Runtime.bindingCalled') {
+        const p = msg.params || {};
+        if (p.name === '__acpCursorReport' && typeof p.payload === 'string') {
+          let data;
+          try { data = JSON.parse(p.payload); } catch { return; }
+          const now = Date.now();
+          if (now - computerCursorState.lastActivityTouchAt >= 10000) {
+            computer.lastActivity = now;
+            computerCursorState.lastActivityTouchAt = now;
+          }
+          emitComputerCursor({ ...data, source: 'cdp' });
+        }
+      } else if (msg.method === 'Page.frameNavigated') {
+        const frame = msg.params && msg.params.frame;
+        if (frame && !frame.parentId && frame.url && !String(frame.url).startsWith('devtools://') && !String(frame.url).startsWith('chrome://')) {
+          computer.currentUrl = String(frame.url);
+          computer.lastActivity = Date.now();
+          emitComputerState();
+          let host = String(frame.url);
+          try { host = new URL(frame.url).host || host; } catch {}
+          emitComputerCursor({ kind: 'navigate', x: 640, y: 56, label: host, source: 'cdp' });
+        }
+      }
+    });
+    const onClosed = () => {
+      if (computerCdp.ws === ws) computerCdp.ws = null;
+      computerCdp.connecting = false;
+      computerCdp.sessions.clear();
+      scheduleComputerCdpReconnect();
+    };
+    ws.addEventListener('close', onClosed);
+    ws.addEventListener('error', () => { try { ws.close(); } catch {} });
+  } catch {
+    computerCdp.ws = null;
+    computerCdp.connecting = false;
+    scheduleComputerCdpReconnect();
+  }
+}
 function findChromiumBin() {
   const roots = [path.join(HOME_DIR, '.cache', 'ms-playwright'), '/ms-playwright'];
   for (const root of roots) {
@@ -4750,10 +5077,59 @@ function waitTcp(port, ms = 8000) {
     probe();
   });
 }
+function launchComputerChrome(startUrl = 'about:blank') {
+  const chrome = findChromiumBin();
+  if (!chrome) return false;
+  fs.mkdirSync(COMPUTER_PROFILE, { recursive: true });
+  // A previous container leaves Chromium's Singleton lock pointing to its old hostname/pid; the
+  // browser then opens an "unlock profile" dialog instead of the page. We own the profile here.
+  for (const f of ['SingletonLock', 'SingletonSocket', 'SingletonCookie']) {
+    try { fs.rmSync(path.join(COMPUTER_PROFILE, f), { force: true }); } catch {}
+  }
+  const url = startUrl || 'about:blank';
+  computer.currentUrl = url;
+  spawnBg('chrome', chrome, [
+    '--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
+    '--window-position=0,0', '--window-size=' + COMPUTER_SCREEN_W + ',' + COMPUTER_SCREEN_H, '--remote-debugging-port=' + COMPUTER_CDP_PORT,
+    '--user-data-dir=' + COMPUTER_PROFILE, url,
+  ], { DISPLAY: COMPUTER_DISPLAY });
+  return true;
+}
+async function ensureComputerCdpReady() {
+  if (computerCdpReadyPromise) return computerCdpReadyPromise;
+  computerCdpReadyPromise = (async () => {
+    if (computer.status !== 'running') await startComputer();
+    computer.lastActivity = Date.now();
+    try {
+      const info = await probeComputerCdpVersion(2000);
+      ensureComputerCdpWatcher();
+      computer.lastActivity = Date.now();
+      return info;
+    } catch {}
+    if (!computer.procs.chrome) {
+      if (!launchComputerChrome(computer.currentUrl || 'about:blank')) {
+        throw new Error('Chromium não encontrado para CDP');
+      }
+    }
+    const deadline = Date.now() + 12000;
+    while (Date.now() < deadline) {
+      try {
+        const info = await probeComputerCdpVersion(2000);
+        ensureComputerCdpWatcher();
+        computer.lastActivity = Date.now();
+        return info;
+      } catch {}
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    throw new Error('Chromium CDP não respondeu em 12s');
+  })().finally(() => { computerCdpReadyPromise = null; });
+  return computerCdpReadyPromise;
+}
 async function startComputer(openUrl = '') {
   computer.lastActivity = Date.now();
   if (computer.status === 'running') {
     if (openUrl) await openComputerUrl(openUrl).catch(() => {});
+    ensureComputerCdpWatcher();
     return computerStatus();
   }
   if (computer.status === 'starting') {
@@ -4765,7 +5141,7 @@ async function startComputer(openUrl = '') {
   if (!avail.xvfb || !avail.x11vnc || !avail.websockify) throw new Error('Pacotes do computador (Xvfb, x11vnc, websockify) não estão instalados');
   computer.status = 'starting';
   try { fs.rmSync('/tmp/.X' + COMPUTER_DISPLAY.replace(':', '') + '-lock', { force: true }); } catch {}
-  spawnBg('xvfb', 'Xvfb', [COMPUTER_DISPLAY, '-screen', '0', '1280x800x24', '-ac', '-nolisten', 'tcp']);
+  spawnBg('xvfb', 'Xvfb', [COMPUTER_DISPLAY, '-screen', '0', COMPUTER_SCREEN_W + 'x' + COMPUTER_SCREEN_H + 'x24', '-ac', '-nolisten', 'tcp']);
   await new Promise((r) => setTimeout(r, 600));
   if (avail.fluxbox) spawnBg('wm', 'fluxbox', [], { DISPLAY: COMPUTER_DISPLAY });
   spawnBg('vnc', 'x11vnc', ['-display', COMPUTER_DISPLAY, '-rfbport', String(COMPUTER_VNC_PORT), '-localhost', '-nopw', '-forever', '-shared', '-noxdamage', '-quiet']);
@@ -4773,29 +5149,18 @@ async function startComputer(openUrl = '') {
   spawnBg('ws', 'websockify', ['127.0.0.1:' + COMPUTER_WS_PORT, '127.0.0.1:' + COMPUTER_VNC_PORT]);
   const wsOk = await waitTcp(COMPUTER_WS_PORT, 6000);
   if (!wsOk) { stopComputer(); throw new Error('Falha ao iniciar o servidor VNC/websockify'); }
-  const chrome = findChromiumBin();
-  if (chrome) {
-    fs.mkdirSync(COMPUTER_PROFILE, { recursive: true });
-    // A previous container leaves Chromium's Singleton lock pointing to its old hostname/pid; the
-    // browser then opens an "unlock profile" dialog instead of the page. We own the profile here.
-    for (const f of ['SingletonLock', 'SingletonSocket', 'SingletonCookie']) {
-      try { fs.rmSync(path.join(COMPUTER_PROFILE, f), { force: true }); } catch {}
-    }
-    const startUrl = openUrl || 'about:blank';
-    computer.currentUrl = startUrl;
-    spawnBg('chrome', chrome, [
-      '--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
-      '--window-position=0,0', '--window-size=1280,800', '--remote-debugging-port=' + COMPUTER_CDP_PORT,
-      '--user-data-dir=' + COMPUTER_PROFILE, startUrl,
-    ], { DISPLAY: COMPUTER_DISPLAY });
-  }
+  launchComputerChrome(openUrl || 'about:blank');
   computer.status = 'running';
   computer.startedAt = new Date().toISOString();
   computer.lastActivity = Date.now();
   audit({ action: 'computer-start', url: openUrl || '' });
+  emitComputerState();
+  ensureComputerCdpWatcher();
   return computerStatus();
 }
 function stopComputer() {
+  stopComputerCdpWatcher();
+  computerCursorState.lastCursor = null;
   for (const key of ['chrome', 'ws', 'vnc', 'wm', 'xvfb']) {
     const p = computer.procs[key];
     if (p) { try { p.kill('SIGTERM'); } catch {} delete computer.procs[key]; }
@@ -4805,14 +5170,21 @@ function stopComputer() {
   computer.startedAt = '';
   if (computer.needsHuman.active) resolveComputerHuman('skip');
   audit({ action: 'computer-stop' });
+  emitComputerState();
   return computerStatus();
 }
 async function openComputerUrl(url) {
   const target = String(url || '').trim();
   if (!/^https?:\/\//i.test(target)) throw new Error('URL deve começar com http:// ou https://');
-  if (computer.status !== 'running') return startComputer(target);
+  if (computer.status !== 'running') {
+    const st = await startComputer(target);
+    emitComputerCursor({ kind: 'navigate', x: 640, y: 56, label: target, source: 'open' });
+    return st;
+  }
   computer.lastActivity = Date.now();
   computer.currentUrl = target;
+  emitComputerState();
+  emitComputerCursor({ kind: 'navigate', x: 640, y: 56, label: target, source: 'open' });
   // Open tab via Chromium CDP if available, otherwise launch a new Chromium window with the same profile.
   try {
     const r = await fetch('http://127.0.0.1:' + COMPUTER_CDP_PORT + '/json/new?' + encodeURIComponent(target), { method: 'PUT', signal: AbortSignal.timeout(4000) });
@@ -4828,7 +5200,9 @@ async function openComputerUrl(url) {
 function setComputerControl(mode) {
   computer.control = mode === 'human' ? 'human' : 'bot';
   computer.lastActivity = Date.now();
+  if (computer.control === 'human') emitComputerCursorHide();
   audit({ action: 'computer-control', mode: computer.control });
+  emitComputerState();
   return computerStatus();
 }
 async function requestComputerHuman(b) {
@@ -4837,12 +5211,14 @@ async function requestComputerHuman(b) {
   const chatId = String(b.chatId || '');
   await startComputer(url);
   computer.control = 'human';
+  emitComputerCursorHide();
   const nh = {
     active: true, reason, url, chatId, at: new Date().toISOString(), action: '',
     promise: null, resolve: null,
   };
   nh.promise = new Promise((resolve) => { nh.resolve = resolve; });
   computer.needsHuman = nh;
+  emitComputerState();
   if (chatId && isWeb(chatId)) webEmit(chatId, { type: 'computer', computer: computerStatus() });
   webGlobalEmit({ type: 'computer_need_human', chatId, reason, tag: 'computer-need-human', url: '/#/computer' });
   notifyPush({ title: 'Computador precisa de você', body: reason, chatId, tag: 'computer-need-human', url: '/#/computer' });
@@ -4865,6 +5241,7 @@ function resolveComputerHuman(action = 'done') {
   nh.action = action === 'skip' ? 'skip' : 'done';
   computer.control = 'bot';
   computer.lastActivity = Date.now();
+  emitComputerState();
   if (nh.chatId && isWeb(nh.chatId)) webEmit(nh.chatId, { type: 'computer', computer: computerStatus() });
   if (nh.resolve) nh.resolve(nh.action);
   audit({ action: 'computer-resolve', result: nh.action });
@@ -4905,6 +5282,33 @@ function computerViewerHtml(wsPath, viewOnly) {
     'let rfb = null;',
     'let connected = false;',
     'let viewOnlyMode = ' + (viewOnly ? 'true' : 'false') + ';',
+    'let observedCanvas = null;',
+    'function postCanvasRect() {',
+    '  const canvas = screen.querySelector("canvas");',
+    '  const fbW = (canvas && canvas.width > 0) ? canvas.width : ((rfb && rfb._fbWidth > 0) ? rfb._fbWidth : ' + COMPUTER_SCREEN_W + ');',
+    '  const fbH = (canvas && canvas.height > 0) ? canvas.height : ((rfb && rfb._fbHeight > 0) ? rfb._fbHeight : ' + COMPUTER_SCREEN_H + ');',
+    '  let rect = null;',
+    '  if (connected && canvas) {',
+    '    const r = canvas.getBoundingClientRect();',
+    '    rect = { left: r.left, top: r.top, width: r.width, height: r.height };',
+    '  }',
+    '  try { window.parent.postMessage({ type: "computer-canvas-rect", rect, fb: { w: fbW, h: fbH }, connected }, window.location.origin); } catch {}',
+    '}',
+    'const ro = typeof ResizeObserver === "function" ? new ResizeObserver(() => postCanvasRect()) : null;',
+    'function syncObservedCanvas() {',
+    '  const c = screen.querySelector("canvas");',
+    '  if (c === observedCanvas) return;',
+    '  if (ro && observedCanvas) { try { ro.unobserve(observedCanvas); } catch {} }',
+    '  observedCanvas = c;',
+    '  if (ro && c) { try { ro.observe(c); } catch {} }',
+    '  postCanvasRect();',
+    '}',
+    'if (ro) { try { ro.observe(screen); } catch {} }',
+    'if (typeof MutationObserver === "function") {',
+    '  const mo = new MutationObserver(() => syncObservedCanvas());',
+    '  mo.observe(screen, { childList: true, subtree: true });',
+    '}',
+    'window.addEventListener("resize", postCanvasRect);',
     'function focusRemote() { if (rfb && !rfb.viewOnly) rfb.focus(); }',
     'function updateControls() { tools.hidden = !rfb || !connected || rfb.viewOnly; if (tools.hidden) { keyboard.hidden = true; textInput.value = ""; keyboardToggle.setAttribute("aria-expanded", "false"); } }',
     'function sendText(text) {',
@@ -4923,8 +5327,8 @@ function computerViewerHtml(wsPath, viewOnly) {
     '  rfb.scaleViewport = true; rfb.resizeSession = false; rfb.clipViewport = false;',
     '  rfb.viewOnly = viewOnlyMode;',
     '  updateControls();',
-    '  rfb.addEventListener("connect", () => { connected = true; updateControls(); msg.style.display = "none"; if (!rfb.viewOnly) focusRemote(); parent.postMessage({ type: "computer-connected" }, location.origin); });',
-    '  rfb.addEventListener("disconnect", () => { connected = false; updateControls(); msg.textContent = "Desconectado. Reconectando..."; msg.style.display = "flex"; setTimeout(connect, 2000); });',
+    '  rfb.addEventListener("connect", () => { connected = true; updateControls(); msg.style.display = "none"; if (!rfb.viewOnly) focusRemote(); parent.postMessage({ type: "computer-connected" }, location.origin); syncObservedCanvas(); postCanvasRect(); requestAnimationFrame(() => postCanvasRect()); });',
+    '  rfb.addEventListener("disconnect", () => { connected = false; updateControls(); postCanvasRect(); msg.textContent = "Desconectado. Reconectando..."; msg.style.display = "flex"; setTimeout(connect, 2000); });',
     '}',
     'screen.addEventListener("pointerdown", focusRemote, { capture: true });',
     'screen.addEventListener("touchstart", focusRemote, { passive: true, capture: true });',
@@ -4942,7 +5346,9 @@ function computerViewerHtml(wsPath, viewOnly) {
     'sendTextButton.addEventListener("click", submitText);',
     'textInput.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); submitText(); } });',
     'window.addEventListener("message", (e) => {',
-    '  if (e.source !== parent || e.origin !== location.origin || !rfb || !e.data) return;',
+    '  if (e.source !== parent || e.origin !== location.origin || !e.data) return;',
+    '  if (e.data.type === "computer-rect-request") { syncObservedCanvas(); postCanvasRect(); return; }',
+    '  if (!rfb) return;',
     '  if (e.data.type === "viewOnly") { viewOnlyMode = Boolean(e.data.value); rfb.viewOnly = viewOnlyMode; updateControls(); if (!rfb.viewOnly) focusRemote(); }',
     '  if (e.data.type === "computer-focus") focusRemote();',
     '  if (e.data.type === "computer-keyboard" && e.data.action === "open" && !rfb.viewOnly) { keyboard.hidden = false; keyboardToggle.setAttribute("aria-expanded", "true"); textInput.focus(); }',
@@ -5035,11 +5441,23 @@ async function fillComputerLogin(b) {
   }
   const totp = s.totpSecret ? generateTotp(s.totpSecret) : '';
   const payload = JSON.stringify({ u: s.username || '', p: s.value || '', otp: totp, submit: Boolean(b.submit) });
-  const expr = '((d) => { const set = (el, v) => { if (!el || !v) return false; const proto = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value"); if (proto && proto.set) proto.set.call(el, v); else el.value = v; el.dispatchEvent(new Event("input", { bubbles: true })); el.dispatchEvent(new Event("change", { bubbles: true })); return true; }; const vis = (el) => el && el.offsetParent !== null && !el.disabled; const pass = [...document.querySelectorAll("input[type=password]")].find(vis); const user = [...document.querySelectorAll("input[type=email],input[name*=user i],input[name*=email i],input[name*=login i],input[autocomplete=username],input[type=text]")].find((el) => vis(el) && el !== pass); const otp = [...document.querySelectorAll("input[autocomplete=one-time-code],input[name*=otp i],input[name*=totp i],input[name*=code i],input[name*=token i],input[inputmode=numeric]")].find((el) => vis(el) && el !== user && el !== pass); const filled = { username: set(user, d.u), password: set(pass, d.p), totp: set(otp, d.otp) }; if (d.submit && (pass || otp)) { const form = (pass || otp).closest("form"); const btn = form && form.querySelector("button[type=submit],input[type=submit]"); if (btn) btn.click(); else if (form) form.requestSubmit(); } return { ok: Boolean(filled.username || filled.password || filled.totp), filled, url: location.origin }; })(' + payload + ')';
+  const expr = '((d) => { const pt = (el) => { if (!el || typeof el.getBoundingClientRect !== "function") return null; const r = el.getBoundingClientRect(); const chromeY = Math.max(0, (window.outerHeight || 0) - (window.innerHeight || 0)); const chromeX = Math.max(0, Math.round(((window.outerWidth || 0) - (window.innerWidth || 0)) / 2)); return { x: Math.round((window.screenX || 0) + chromeX + r.left + r.width * 0.5), y: Math.round((window.screenY || 0) + chromeY + r.top + r.height * 0.5) }; }; const set = (el, v) => { if (!el || !v) return false; const proto = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value"); if (proto && proto.set) proto.set.call(el, v); else el.value = v; el.dispatchEvent(new Event("input", { bubbles: true })); el.dispatchEvent(new Event("change", { bubbles: true })); return true; }; const vis = (el) => el && el.offsetParent !== null && !el.disabled; const pass = [...document.querySelectorAll("input[type=password]")].find(vis); const user = [...document.querySelectorAll("input[type=email],input[name*=user i],input[name*=email i],input[name*=login i],input[autocomplete=username],input[type=text]")].find((el) => vis(el) && el !== pass); const otp = [...document.querySelectorAll("input[autocomplete=one-time-code],input[name*=otp i],input[name*=totp i],input[name*=code i],input[name*=token i],input[inputmode=numeric]")].find((el) => vis(el) && el !== user && el !== pass); const filled = { username: set(user, d.u), password: set(pass, d.p), totp: set(otp, d.otp) }; const coords = { username: filled.username ? pt(user) : null, password: filled.password ? pt(pass) : null, totp: filled.totp ? pt(otp) : null, submit: null }; let submitted = false; if (d.submit && (pass || otp)) { const form = (pass || otp).closest("form"); const btn = form && form.querySelector("button[type=submit],input[type=submit]"); coords.submit = pt(btn || form); if (btn) { btn.click(); submitted = true; } else if (form) { form.requestSubmit(); submitted = true; } } return { ok: Boolean(filled.username || filled.password || filled.totp), filled, coords, submitted, url: location.origin }; })(' + payload + ')';
   const result = await cdpEval(page.webSocketDebuggerUrl, expr);
-  audit({ action: 'vault-autofill', name: s.name, origin: pageOrigin, filled: result && result.filled ? result.filled : {} });
+  const filled = (result && result.filled) || {};
+  const coords = (result && result.coords) || {};
+  for (const [k, lbl] of [['username', 'Usuário'], ['password', 'Senha'], ['totp', '2FA']]) {
+    if (filled[k]) {
+      const c = coords[k] || { x: 640, y: 400 };
+      emitComputerCursor({ kind: 'fill_login', x: c.x, y: c.y, label: lbl, text: '••••••', sensitive: true, source: 'fill-login' });
+    }
+  }
+  if (b.submit && result && result.submitted) {
+    const sc = coords.submit || { x: 640, y: 460 };
+    emitComputerCursor({ kind: 'click', x: sc.x, y: sc.y, button: 'left', label: 'Entrar', source: 'fill-login' });
+  }
+  audit({ action: 'vault-autofill', name: s.name, origin: pageOrigin, filled });
   captureComputerFrame('login:' + s.name).catch(() => {});
-  return { ok: Boolean(result && result.ok), filled: (result && result.filled) || {}, origin: pageOrigin };
+  return { ok: Boolean(result && result.ok), filled, origin: pageOrigin };
 }
 
 // ---------- parallel background task sessions (Nod Task Sessions / Dots Cloud Threads) ----------
@@ -11991,6 +12409,18 @@ async function handleAdmin(req, res, u, raw) {
     }
     if (a === 'computer') {
       if (b === 'status' && m === 'GET') return send(200, computerStatus());
+      if (b === 'events' && !c2 && m === 'GET') {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
+        const write = (ev) => res.write('data: ' + JSON.stringify(ev) + '\n\n');
+        const lc = computerCursorState.lastCursor;
+        const recentCursor = (lc && computer.control === 'bot' && (Date.now() - lc.ts) < 5000) ? lc : null;
+        write({ type: 'hello', status: computer.status, control: computer.control, screen: { w: COMPUTER_SCREEN_W, h: COMPUTER_SCREEN_H }, lastCursor: recentCursor });
+        computerSseClients.add(write);
+        const ping = setInterval(() => { try { res.write(': ping\n\n'); } catch {} }, 20000);
+        if (ping.unref) ping.unref();
+        res.on('close', () => { clearInterval(ping); computerSseClients.delete(write); });
+        return;
+      }
       if (b === 'start' && m === 'POST') return send(200, await startComputer(body.url || ''));
       if (b === 'stop' && m === 'POST') return send(200, stopComputer());
       if (b === 'control' && m === 'POST') return send(200, setComputerControl(body.mode));
@@ -12336,6 +12766,22 @@ const server = http.createServer((req, res) => {
       if (!isLocal(req)) { res.writeHead(403); return res.end(); }
       try {
         const sub = decodeURIComponent(u.pathname.split('/')[2] || '');
+        if (sub === 'cdp' && req.method === 'GET') {
+          const cdpSub = u.pathname.replace(/^\/computer\/cdp/, '').replace(/\/+(?![\s\S])/, '');
+          if (cdpSub === '/json/version') {
+            const info = await ensureComputerCdpReady();
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify(info));
+          }
+          if (cdpSub === '/json' || cdpSub === '/json/list') {
+            await ensureComputerCdpReady();
+            const r = await fetch('http://127.0.0.1:' + COMPUTER_CDP_PORT + cdpSub, { signal: AbortSignal.timeout(4000) });
+            const txt = await r.text();
+            res.writeHead(r.status, { 'Content-Type': r.headers.get('content-type') || 'application/json' });
+            return res.end(txt);
+          }
+          throw new Error('rota CDP inválida: ' + cdpSub);
+        }
         const b = raw.length ? JSON.parse(raw.toString('utf8') || '{}') : {};
         let out;
         if (sub === 'status' && req.method === 'GET') out = computerStatus();
@@ -12344,6 +12790,7 @@ const server = http.createServer((req, res) => {
         else if (sub === 'stop' && req.method === 'POST') out = stopComputer();
         else if (sub === 'need-human' && req.method === 'POST') out = await requestComputerHuman(b);
         else if (sub === 'fill-login' && req.method === 'POST') out = await fillComputerLogin(b);
+        else if (sub === 'cursor' && req.method === 'POST') out = emitComputerCursor({ ...b, source: b.source || 'api' }) || { suppressed: true };
         else throw new Error('rota de computador inválida');
         res.writeHead(200, { 'Content-Type': 'application/json' });
         return res.end(JSON.stringify(out, null, 2));
