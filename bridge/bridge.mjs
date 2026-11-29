@@ -279,6 +279,7 @@ function safeSettingsView() {
     tierModels: TIER_DEFAULTS,
     tierProviders: TIER_PROVIDERS_DEFAULT,
   }, settings.routing || {});
+  out.routingStatus = routingStatusView();
   out.guestAccess = Array.isArray(settings.guestAccess) ? settings.guestAccess : [];
   out.whatsapp = whatsappView();
   if (out.telegram) {
@@ -2634,6 +2635,17 @@ function autoCommand(c, arg) {
     '- Esta conversa: ' + (c.tierLock || c.providerLock ? 'fixada (/auto unlock libera)' : 'automática') + '\n' +
     '- Uso dos limites: ' + pr;
 }
+// Estado ao vivo do roteamento para o painel (só cache; nunca bloqueia): pressão 0..100 e execuções em andamento por provedor.
+function routingStatusView() {
+  try { refreshProviderPressure(); } catch {}
+  const providers = {};
+  for (const p of Object.keys(PROVIDERS)) {
+    let pressure = 0; try { pressure = Math.round(providerPressure(p)); } catch {}
+    let available = false; try { available = Boolean(isProviderAvailable(p)); } catch {}
+    providers[p] = { pressure, active: providerActive.get(p) || 0, available };
+  }
+  return { autoTier: autoTierOn(), autoProvider: autoProviderOn(), providers, at: new Date().toISOString() };
+}
 function autoProviderOn() { const r = settings.routing || {}; return r.autoProvider === true; }
 // Auto-provider: por tier, uma lista de provedores do mais barato ao mais caro. Pula o que não está instalado/logado,
 // o que está perto do limite de uso (janela 5h/semanal) e o que já tem execuções demais rodando agora.
@@ -3201,26 +3213,30 @@ function recordRun(chatId, entry) {
 
 // ---------- commands (answered immediately, outside the queue) ----------
 const HELP = [
-  '*Todos os comandos*',
-  '/new: começa uma conversa nova (mantém modelo e esforço)',
-  '/session: lista as últimas 10 sessões desta conversa; /session N (ou responda com o número) retoma a sessão N. As sessões também aparecem no painel, onde dá para continuar',
-  '/status: sessão, modelo, tarefa em andamento e totais',
-  '/auto: modelo e provedor automáticos por complexidade, limites de uso e custo (/auto on, /auto off, /auto lock)',
-  '/log [n]: últimas n execuções (padrão 5) com horário, duração, custo e erros',
-  '/usage: total de execuções, tempo e custo desta conversa',
-  '/provider [claude|antigravity|copilot|opencode|deepseek|ollama|openai_compat]: escolhe quem responde nesta conversa (fica salvo). DeepSeek roda via Claude Code isolado; Copilot usa GitHub Copilot CLI; OpenCode usa modelos gratuitos',
-  '/model [opus|sonnet|haiku|fable|<id>|default]: troca o modelo desta conversa (fica salvo). No Antigravity, a lista vem ao vivo do agy models',
-  '/effort [low|medium|high|xhigh|max|default]: nível de esforço (fica salvo). No Antigravity, mostra só os níveis do modelo escolhido',
-  '/bot [nome]: troca o bot (persona) que responde nesta conversa e começa uma conversa nova',
-  '/stop: interrompe a tarefa em andamento',
-  '/send <número> <mensagem>: manda uma mensagem para outro número (direto, sem passar pelo Claude)',
-  '/schedules: lista os agendamentos',
-  '/pause <id>: pausa ou retoma um agendamento',
-  '/resume <id>: retoma um agendamento pausado',
-  '/cancel <id>: remove um agendamento',
-  '/help: esta lista',
-  'Para agendar, peça em linguagem natural: "todo dia às 8h me mande a previsão do tempo".',
-  'Qualquer outro texto vai para o Claude Code. Imagens, áudios e documentos são salvos em inbox/ e o caminho é passado ao Claude.',
+  '*Comandos*',
+  '',
+  '*Conversa*',
+  '`/new` — nova conversa',
+  '`/session [n]` — listar ou retomar sessões',
+  '`/bot [nome]` — trocar bot (persona)',
+  '`/stop` — interromper tarefa atual',
+  '',
+  '*Modelo & Provedor*',
+  '`/auto [on|off|lock]` — roteamento automático',
+  '`/provider [nome]` — trocar provedor',
+  '`/model [nome]` — trocar modelo',
+  '`/effort [nível]` — nível de esforço',
+  '',
+  '*Status & Histórico*',
+  '`/status` — sessão, modelo e totais',
+  '`/usage` — tempo e custo da conversa',
+  '`/log [n]` — últimas execuções',
+  '',
+  '*Agendamentos*',
+  '`/schedules` — listar agendamentos',
+  '`/pause <id>` · `/resume <id>` · `/cancel <id>`',
+  '',
+  '_Dica: peça agendamentos em linguagem natural (ex.: "todo dia às 8h me mande o clima")._',
 ].join('\n');
 
 // ---------- tap-to-choose: WhatsApp polls, with a numbered menu as fallback ----------
@@ -3983,7 +3999,7 @@ function resetSessions(c, keepTranscript) {
 // Writing in the panel: an archived mirror is a plain web chat resuming its frozen session ids; the live mirror
 // runs on the origin's queue with the origin's sessions copied in before and back out after the turn.
 const SESSION_STATE_KEYS = [...SESSION_KEYS, 'sessSeq', 'sessProv', 'transcript', 'tseq', 'lastProvider', 'botSessions'];
-const CHAT_CONFIG_KEYS = ['bot', 'provider', 'model', 'effort', 'agyModel', 'agyEffort', 'ocModel', 'olModel', 'cpModel', 'dsModel'];
+const CHAT_CONFIG_KEYS = ['bot', 'provider', 'model', 'effort', 'agyModel', 'agyEffort', 'ocModel', 'olModel', 'cpModel', 'dsModel', 'tierLock', 'providerLock'];
 const SESSION_LIST_MAX = 10;
 const mirrorChannel = (id) => (isTelegram(id) ? 'telegram' : isWhatsApp(id) && !String(id).endsWith('@g.us') ? 'whatsapp' : '');
 const isMirrorable = (id) => Boolean(mirrorChannel(id));
@@ -13129,6 +13145,7 @@ function chatView(id) {
     model: c.model || '', effort: c.effort || '', agyModel: c.agyModel || '', agyEffort: c.agyEffort || '', dsModel: c.dsModel || '',
     session: c.session || '', agySession: c.agySession || '', ocSession: c.ocSession || '', olSession: c.olSession || '', cpSession: c.cpSession || '', dsSession: c.dsSession || '', created: c.created || '', readAt: c.readAt || '', unread,
     pinned: Boolean(c.pinned), archived: Boolean(c.archived),
+    tierLock: Boolean(c.tierLock), providerLock: Boolean(c.providerLock), autoLock: Boolean(c.tierLock && c.providerLock),
     totals: c.totals || { runs: 0, cost: 0, ms: 0, errors: 0 }, runs: c.runs || [], lastUsage: c.lastUsage || null,
     running: r ? { started: r.started, prompt: r.prompt } : null,
     queued: Math.max(0, (pending.get(id) || 0) - (r ? 1 : 0)),
@@ -13897,6 +13914,11 @@ async function handleAdmin(req, res, u, raw) {
         if (nb.id === DEFAULT_BOT) delete c.bot; else c.bot = nb.id;
       }
       if ('pinned' in body) { if (body.pinned) c.pinned = true; else delete c.pinned; }
+      // /auto lock|unlock pelo painel: autoLock liga/desliga os dois; tierLock/providerLock individuais têm prioridade.
+      for (const k of ['autoLock', 'tierLock', 'providerLock']) if (k in body && typeof body[k] !== 'boolean') throw new Error(k + ' precisa ser booleano');
+      if ('autoLock' in body) { if (body.autoLock) { c.tierLock = true; c.providerLock = true; } else { delete c.tierLock; delete c.providerLock; } }
+      for (const k of ['tierLock', 'providerLock']) if (k in body) { if (body[k]) c[k] = true; else delete c[k]; }
+      if ('autoLock' in body || 'tierLock' in body || 'providerLock' in body) audit({ action: 'chat-auto-lock', chatId: b, tierLock: Boolean(c.tierLock), providerLock: Boolean(c.providerLock), via: 'panel' });
       if ('archived' in body) { if (body.archived) c.archived = true; else delete c.archived; }
       if (body.read) c.readAt = new Date().toISOString();
       if (body.reset) { if (patchOrigin) throw new Error('use /new no ' + (mirrorChannel(patchOrigin) === 'telegram' ? 'Telegram' : 'WhatsApp') + ' para começar outra sessão'); resetSessions(c); }
