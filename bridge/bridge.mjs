@@ -34,7 +34,7 @@ const COPILOT_MODELS = [
   { id: 'gemini-3-pro-preview', label: 'Gemini 3 Pro' },
   { id: 'mai-code-2-flash', label: 'MAI Code 2 Flash' },
 ];
-const PROVIDERS = { claude: 'Claude Code', antigravity: 'Antigravity', opencode: 'OpenCode', copilot: 'GitHub Copilot', openai_compat: 'API Direta (DeepSeek)', ollama: 'Ollama Cloud' };
+const PROVIDERS = { claude: 'Claude Code', antigravity: 'Antigravity', opencode: 'OpenCode', copilot: 'GitHub Copilot', deepseek: 'DeepSeek (Claude Code)', openai_compat: 'API Direta (BYOM)', ollama: 'Ollama Cloud' };
 // Ollama Cloud runs through the Claude Code binary, pointed at the local Ollama daemon (signed in with
 // `ollama signin`, which offloads "-cloud" models to Ollama's servers). Env vars are per child process only,
 // so the regular Claude provider is never touched.
@@ -54,6 +54,69 @@ function ollamaEnv(model) {
   return { ANTHROPIC_BASE_URL: OLLAMA_URL, ANTHROPIC_AUTH_TOKEN: 'ollama', ANTHROPIC_API_KEY: '',
     ANTHROPIC_MODEL: model, ANTHROPIC_DEFAULT_OPUS_MODEL: model, ANTHROPIC_DEFAULT_SONNET_MODEL: model,
     ANTHROPIC_DEFAULT_HAIKU_MODEL: model, CLAUDE_CODE_SUBAGENT_MODEL: model, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1' };
+}
+// DeepSeek via Claude Code: isolated child-process env pointing at DeepSeek's Anthropic-compatible endpoint.
+// Regular Claude Code sessions and auth are never modified.
+const DEEPSEEK_ANTHROPIC_URL = env.DEEPSEEK_ANTHROPIC_URL || 'https://api.deepseek.com/anthropic';
+const DEEPSEEK_API_URL = String(env.DEEPSEEK_API_URL || 'https://api.deepseek.com').replace(/\/+(?![\s\S])/, '');
+const DEEPSEEK_DEFAULT_MODEL = env.DEEPSEEK_DEFAULT_MODEL || 'deepseek-flash';
+const DEEPSEEK_MODELS = [
+  { id: 'deepseek-flash', label: 'DeepSeek V4.1 Flash' },
+  { id: 'deepseek-v4-pro', label: 'DeepSeek V4 Pro' },
+];
+const DEEPSEEK_EFFORTS = ['low', 'high', 'max'];
+// Official DeepSeek pricing in USD per 1M tokens.
+// Peak: Mon-Fri 01:00-04:00 UTC and 06:00-10:00 UTC; Off-Peak: all other hours + Sat/Sun.
+const DEEPSEEK_PRICING = {
+  'deepseek-flash': {
+    offPeak: { in: 0.15, cacheRead: 0.003, out: 0.60 },
+    peak: { in: 0.30, cacheRead: 0.006, out: 1.20 },
+  },
+  'deepseek-v4-pro': {
+    offPeak: { in: 0.66, cacheRead: 0.022, out: 1.98 },
+    peak: { in: 1.32, cacheRead: 0.044, out: 3.96 },
+  },
+};
+function isDeepSeekPeak(now = new Date()) {
+  const d = now instanceof Date ? now : new Date(now || Date.now());
+  if (Number.isNaN(d.getTime())) return false;
+  const day = d.getUTCDay(); // 0=Sun, 1=Mon..5=Fri, 6=Sat
+  if (day === 0 || day === 6) return false;
+  const h = d.getUTCHours();
+  return (h >= 1 && h < 4) || (h >= 6 && h < 10);
+}
+function estimateDeepSeekCost(model, usage, now = new Date()) {
+  const u = usage || {};
+  const inTok = Number(u.input_tokens ?? u.in ?? 0) + Number(u.cache_creation_input_tokens || 0);
+  const cacheReadTok = Number(u.cache_read_input_tokens ?? u.cache_read_tokens ?? u.cacheRead ?? 0);
+  const outTok = Number(u.output_tokens ?? u.out ?? 0) + Number(u.thinking_tokens || 0);
+  if (!(inTok > 0 || cacheReadTok > 0 || outTok > 0)) return 0;
+  const m = String(model || '').toLowerCase();
+  const key = (m.includes('v4-pro') || m.includes('pro')) ? 'deepseek-v4-pro' : 'deepseek-flash';
+  const entry = DEEPSEEK_PRICING[key] || DEEPSEEK_PRICING['deepseek-flash'];
+  const rate = isDeepSeekPeak(now) ? entry.peak : entry.offPeak;
+  const raw = (inTok * rate.in + cacheReadTok * rate.cacheRead + outTok * rate.out) / 1000000;
+  return raw > 0 ? Math.round(raw * 1000000) / 1000000 : 0;
+}
+function deepseekApiKey() {
+  const sec = secrets && secrets[secretSlug('deepseek_api_key')];
+  return String((sec && sec.value) || env.DEEPSEEK_API_KEY || '').trim();
+}
+function deepseekEnv(model, apiKey) {
+  const m = String(model || DEEPSEEK_DEFAULT_MODEL);
+  const key = apiKey !== undefined ? String(apiKey || '') : deepseekApiKey();
+  return {
+    ANTHROPIC_BASE_URL: DEEPSEEK_ANTHROPIC_URL,
+    ANTHROPIC_AUTH_TOKEN: key,
+    ANTHROPIC_API_KEY: '',
+    ANTHROPIC_MODEL: m,
+    ANTHROPIC_DEFAULT_OPUS_MODEL: m,
+    ANTHROPIC_DEFAULT_SONNET_MODEL: m,
+    ANTHROPIC_DEFAULT_HAIKU_MODEL: m,
+    CLAUDE_CODE_SUBAGENT_MODEL: m,
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+    API_TIMEOUT_MS: '600000',
+  };
 }
 // Claude keeps its memory notes here; Antigravity gets the same folder so it can read them too.
 const MEMORY_DIR = env.MEMORY_DIR || path.join(env.HOME || '/tmp', '.claude', 'projects', '-home-node-workspace', 'memory');
@@ -237,7 +300,7 @@ const defEffort = () => settings.claudeEffort || ENV_EFFORT;
 const BOTS_FILE = path.join(DATA_DIR, 'bots.json');
 const BOTS_DIR = path.join(DATA_DIR, 'bots');
 const DEFAULT_BOT = 'default';
-const BOT_FIELDS = ['name', 'emoji', 'avatar', 'color', 'description', 'instructions', 'provider', 'model', 'effort', 'agyModel', 'agyEffort', 'ocModel', 'cpModel', 'olModel', 'memory', 'approvalMode', 'allowRules', 'blockRules', 'policyEnforce', 'sandboxed'];
+const BOT_FIELDS = ['name', 'emoji', 'avatar', 'color', 'description', 'instructions', 'provider', 'model', 'effort', 'agyModel', 'agyEffort', 'ocModel', 'cpModel', 'olModel', 'dsModel', 'memory', 'approvalMode', 'allowRules', 'blockRules', 'policyEnforce', 'sandboxed'];
 const APPROVAL_MODES = ['ask', 'auto', 'when_asked', 'handoff', 'never'];
 let bots = loadState('bots', BOTS_FILE, {});
 if (!bots[DEFAULT_BOT]) {
@@ -320,6 +383,7 @@ function runConfig(c, botId) {
     oc: { ocModel: pick('ocModel', '') || (String(pick('model', '')).includes('/') ? String(pick('model', '')) : '') },
     ol: { olModel: pick('olModel', '') || (pick('provider', settings.defaultProvider || 'claude') === 'ollama' ? String(pick('model', '')) : '') },
     cp: { cpModel: pick('cpModel', '') || (pick('provider', settings.defaultProvider || 'claude') === 'copilot' ? String(pick('model', '')) : '') },
+    ds: { dsModel: pick('dsModel', '') || (pick('provider', settings.defaultProvider || 'claude') === 'deepseek' ? String(pick('model', '')) : '') },
   };
 }
 const providerOf = (c) => runConfig(c).provider;
@@ -335,7 +399,7 @@ const isWhatsApp = (chatId) => Boolean(chatId) && !isWeb(chatId) && !isTelegram(
 const SANDBOX_STRIP_KEYS = new Set([
   'COOLIFY_TOKEN', 'BRIDGE_ADMIN_TOKEN', 'WAHA_API_KEY', 'VAULT_KEY', 'WEBHOOK_HMAC_KEY',
   'TELEGRAM_BOT_TOKEN', 'DISCORD_BOT_TOKEN', 'SLACK_BOT_TOKEN', 'SLACK_SIGNING_SECRET',
-  'OPENAI_API_KEY', 'OPENROUTER_API_KEY', 'COMPOSIO_API_KEY', 'GEMINI_API_KEY',
+  'OPENAI_API_KEY', 'OPENROUTER_API_KEY', 'COMPOSIO_API_KEY', 'GEMINI_API_KEY', 'DEEPSEEK_API_KEY',
 ]);
 const SHARED_WA_STRIP_KEYS = new Set(['WAHA_API_KEY', 'WEBHOOK_HMAC_KEY']);
 function buildChildEnv(extra, sandboxed) {
@@ -865,8 +929,9 @@ function runClaude(chatId, prompt, opts, onActivity, onEvent) {
     const policyFile = (!isScript || env.BRIDGE_FORCE_POLICY_HOOK === '1') ? botPolicySettingsFile(opts.bot, opts) : null;
     if (policyFile) args.push('--settings', policyFile);
     if (opts.model) args.push('--model', opts.model);
-    if (opts.effort && !opts.extraEnv) args.push('--effort', opts.effort);
+    if (opts.effort && (!opts.extraEnv || opts.allowEffort)) args.push('--effort', opts.effort);
     if (opts.resume) args.push('--resume', opts.resume);
+    const usageProvider = opts.provider || 'claude';
     const childEnv = buildChildEnv({ WA_CHAT_ID: chatId, WA_BOT_ID: opts.bot ? opts.bot.id : DEFAULT_BOT, WA_READONLY: opts.readOnly ? '1' : '0', ...(opts.extraEnv || {}) }, Boolean(opts.bot && opts.bot.sandboxed));
     const child = spawn(isScript ? process.execPath : CLAUDE_BIN, isScript ? [CLAUDE_BIN, ...args] : args,
       { cwd: WORKDIR, env: childEnv, stdio: [steer ? 'pipe' : 'ignore', 'pipe', 'pipe'] });
@@ -879,7 +944,7 @@ function runClaude(chatId, prompt, opts, onActivity, onEvent) {
     const entry = { child, started: Date.now(), prompt: String(opts.displayPrompt || prompt || '').replace(/\s+/g, ' ').trim().slice(0, 80), bot: opts.bot ? opts.bot.id : '',
       inject: steer ? (text) => { if (!inputOpen) return false; child.stdin.write(userLine(STEER_NOTE + text)); injected.push(text); return true; } : null };
     running.set(chatId, entry);
-    let out = '', err = '', timedOut = false, buf = '';
+    let out = '', err = '', timedOut = false, buf = '', lastAssistantModel = '';
     const results = [];
     // stream-json: one JSON event per line. Tool calls drive the live status; "result" events are the answers.
     child.stdout.on('data', (d) => {
@@ -892,12 +957,19 @@ function runClaude(chatId, prompt, opts, onActivity, onEvent) {
         if (!line) continue;
         let ev; try { ev = JSON.parse(line); } catch { continue; }
         if (onEvent) { try { onEvent(ev); } catch (e) { log('onEvent failed', e.message); } }
-        if (ev.type === 'assistant' && ev.message && Array.isArray(ev.message.content) && onActivity) {
-          for (const block of ev.message.content) if (block.type === 'tool_use') onActivity(describeTool(block.name));
+        if (ev.type === 'assistant' && ev.message) {
+          if (ev.message.model && ev.message.model !== '<synthetic>') lastAssistantModel = String(ev.message.model);
+          if (Array.isArray(ev.message.content) && onActivity) {
+            for (const block of ev.message.content) if (block.type === 'tool_use') onActivity(describeTool(block.name));
+          }
         }
         if (ev.type === 'result') {
-          results.push(ev);
-          logUsage('claude', chatId, ev.total_cost_usd, ev.duration_ms, ev.usage);
+          const modelUsed = opts.model || lastAssistantModel || (ev.modelUsage && Object.keys(ev.modelUsage)[0]) || '';
+          const costUsd = typeof opts.costFn === 'function'
+            ? (Number(opts.costFn(ev.usage, modelUsed, ev)) || 0)
+            : (Number(ev.total_cost_usd) || 0);
+          results.push({ ...ev, _computedCost: costUsd, _modelUsed: modelUsed });
+          logUsage(usageProvider, chatId, costUsd, ev.duration_ms, ev.usage, modelUsed);
           if (inputOpen) { inputOpen = false; try { child.stdin.end(); } catch {} }
         }
       }
@@ -918,8 +990,26 @@ function runClaude(chatId, prompt, opts, onActivity, onEvent) {
         return resolve(runClaude(chatId, opts.handoff && opts.basePrompt !== undefined ? opts.handoff + opts.basePrompt : prompt, { ...opts, resume: undefined, _staleRetry: true }, onActivity, onEvent));
       }
       const sum = (k) => results.reduce((a, x) => a + (Number(x[k]) || 0), 0);
-      done({ text: results.map((x) => x.result || '').filter((x) => x.trim()).join('\n\n'), sessionId: last.session_id,
-        isError: results.some((x) => x.is_error), usage: { cost: sum('total_cost_usd'), ms: sum('duration_ms'), turns: sum('num_turns') } });
+      const totalCostRaw = results.reduce((a, x) => a + (Number(x._computedCost) || 0), 0);
+      const totalCost = Math.round(totalCostRaw * 1000000) / 1000000;
+      const totalIn = results.reduce((a, x) => a + (Number(x.usage && x.usage.input_tokens) || 0) + (Number(x.usage && x.usage.cache_creation_input_tokens) || 0), 0);
+      const totalOut = results.reduce((a, x) => a + (Number(x.usage && x.usage.output_tokens) || 0) + (Number(x.usage && x.usage.thinking_tokens) || 0), 0);
+      const totalCacheRead = results.reduce((a, x) => a + (Number(x.usage && (x.usage.cache_read_input_tokens ?? x.usage.cache_read_tokens)) || 0), 0);
+      done({
+        text: results.map((x) => x.result || '').filter((x) => x.trim()).join('\n\n'),
+        sessionId: last.session_id,
+        provider: usageProvider,
+        isError: results.some((x) => x.is_error),
+        usage: {
+          cost: totalCost,
+          estimated: usageProvider === 'deepseek',
+          ms: sum('duration_ms'),
+          turns: sum('num_turns'),
+          in: totalIn,
+          out: totalOut,
+          cacheRead: totalCacheRead,
+        },
+      });
     });
   });
 }
@@ -1871,6 +1961,7 @@ function isProviderAvailable(p) {
   if (p === 'antigravity') return fs.existsSync(AGY_BIN);
   if (p === 'opencode') return Boolean(OPENCODE_BIN && (OPENCODE_BIN === 'opencode' || fs.existsSync(OPENCODE_BIN)));
   if (p === 'copilot') return Boolean(COPILOT_BIN && (COPILOT_BIN === 'copilot' || fs.existsSync(COPILOT_BIN)));
+  if (p === 'deepseek') return Boolean(CLAUDE_BIN && (CLAUDE_BIN === 'claude' || fs.existsSync(CLAUDE_BIN)) && deepseekApiKey());
   if (p === 'ollama') return fs.existsSync(OLLAMA_BIN);
   if (p === 'openai_compat') return compatConfig().enabled;
   return false;
@@ -1902,11 +1993,29 @@ async function invokeProviderOnce(provider, chatId, actualPrompt, cfg, opts, onA
     const model = opts.modelOverride || (cfg.cp && cfg.cp.cpModel) || settings.copilotModel || COPILOT_DEFAULT_MODEL;
     return runCopilot(chatId, text, { model, effort: cfg.effort, resume: opts.resume, botId: effectiveBot.id, bot: effectiveBot, sandboxed: isSandboxed, readOnly: opts.readOnly, displayPrompt }, onActivity, onEvent);
   }
+  if (provider === 'deepseek') {
+    const apiKey = deepseekApiKey();
+    if (!apiKey) return { error: 'DeepSeek (Claude Code) sem chave configurada (salve deepseek_api_key no cofre ou defina DEEPSEEK_API_KEY).', text: '', isError: true, provider: 'deepseek' };
+    const model = opts.modelOverride || (cfg.ds && cfg.ds.dsModel) || settings.deepseekModel || DEEPSEEK_DEFAULT_MODEL;
+    const eff = cfg.effort && DEEPSEEK_EFFORTS.includes(cfg.effort) ? cfg.effort : '';
+    return runClaude(chatId, actualPrompt, {
+      ...opts,
+      model,
+      effort: eff,
+      allowEffort: Boolean(eff),
+      resume: opts.resume,
+      extraEnv: deepseekEnv(model, apiKey),
+      provider: 'deepseek',
+      costFn: (u, m) => estimateDeepSeekCost(m || model, u),
+      bot: effectiveBot,
+      displayPrompt,
+    }, onActivity, onEvent);
+  }
   if (provider === 'ollama') {
     const model = opts.modelOverride || (cfg.ol && cfg.ol.olModel) || settings.ollamaModel || OLLAMA_DEFAULT_MODEL;
-    try { await ensureOllama(); } catch (e) { return { error: e.message, text: '', isError: true }; }
+    try { await ensureOllama(); } catch (e) { return { error: e.message, text: '', isError: true, provider: 'ollama' }; }
     const { effort: _e, ...rest } = opts;
-    return runClaude(chatId, actualPrompt, { model, ...rest, resume: opts.resume, extraEnv: ollamaEnv(model), bot: effectiveBot, displayPrompt }, onActivity, onEvent);
+    return runClaude(chatId, actualPrompt, { model, ...rest, resume: opts.resume, extraEnv: ollamaEnv(model), provider: 'ollama', costFn: () => 0, bot: effectiveBot, displayPrompt }, onActivity, onEvent);
   }
   if (provider === 'openai_compat') {
     const model = opts.modelOverride || cfg.model;
@@ -2076,7 +2185,7 @@ const HELP = [
   '/status: sessão, modelo, tarefa em andamento e totais',
   '/log [n]: últimas n execuções (padrão 5) com horário, duração, custo e erros',
   '/usage: total de execuções, tempo e custo desta conversa',
-  '/provider [claude|antigravity|copilot|opencode]: escolhe quem responde nesta conversa (fica salvo). Copilot usa GitHub Copilot CLI; OpenCode usa modelos gratuitos',
+  '/provider [claude|antigravity|copilot|opencode|deepseek|ollama|openai_compat]: escolhe quem responde nesta conversa (fica salvo). DeepSeek roda via Claude Code isolado; Copilot usa GitHub Copilot CLI; OpenCode usa modelos gratuitos',
   '/model [opus|sonnet|haiku|fable|<id>|default]: troca o modelo desta conversa (fica salvo). No Antigravity, a lista vem ao vivo do agy models',
   '/effort [low|medium|high|xhigh|max|default]: nível de esforço (fica salvo). No Antigravity, mostra só os níveis do modelo escolhido',
   '/bot [nome]: troca o bot (persona) que responde nesta conversa e começa uma conversa nova',
@@ -2097,7 +2206,7 @@ const MODEL_CHOICES = [['Opus', '/model opus'], ['Sonnet', '/model sonnet'], ['H
 const EFFORT_CHOICES = [['low', '/effort low'], ['medium', '/effort medium'], ['high', '/effort high'], ['xhigh', '/effort xhigh'], ['max', '/effort max'], ['Padrão', '/effort default']];
 const HELP_MENU = [['Status', '/status'], ['Nova conversa', '/new'], ['Trocar modelo', '/model'], ['Trocar esforço', '/effort'],
   ['Uso e custo', '/usage'], ['Últimas execuções', '/log'], ['Agendamentos', '/schedules'], ['Interromper tarefa', '/stop'], ['Trocar provedor', '/provider'], ['Trocar bot', '/bot'], ['Sessões', '/session']];
-const PROVIDER_CHOICES = [['Claude Code', '/provider claude'], ['Antigravity', '/provider antigravity'], ['GitHub Copilot', '/provider copilot'], ['OpenCode (grátis)', '/provider opencode'], ['Ollama Cloud', '/provider ollama']];
+const PROVIDER_CHOICES = [['Claude Code', '/provider claude'], ['Antigravity', '/provider antigravity'], ['GitHub Copilot', '/provider copilot'], ['OpenCode (grátis)', '/provider opencode'], ['DeepSeek (Claude Code)', '/provider deepseek'], ['Ollama Cloud', '/provider ollama']];
 const MENU_TTL = 120000;
 const menus = new Map();  // chatId -> { at, options: [command] }   numbered menu waiting for a "1", "2"...
 const polls = new Map();  // poll message id (last segment) -> { chatId, options: { label: command } }
@@ -2297,14 +2406,24 @@ async function command(chatId, body) {
     case '/provider': {
       const cur = PROVIDERS[providerOf(c)];
       if (!arg) return sendChoice(chatId, 'Provedor atual: ' + cur + '. Escolha:', PROVIDER_CHOICES);
-      const a = arg.toLowerCase(); const want = (a === 'code' || a === 'claude') ? 'claude' : (a === 'agy' || a === 'antigravity') ? 'antigravity' : (a === 'oc' || a === 'opencode') ? 'opencode' : (a === 'cp' || a === 'gh' || a === 'github' || a === 'copilot') ? 'copilot' : (a === 'ollama' || a === 'cloud') ? 'ollama' : (a === 'deepseek' || a === 'ds' || a === 'byom' || a === 'compat' || a === 'openai_compat') ? 'openai_compat' : a;
-      if (!PROVIDERS[want]) return reply(chatId, 'Provedor inválido. Opções: claude, antigravity, copilot, opencode, ollama, deepseek.', true);
-      if (want === 'openai_compat' && !isProviderAvailable('openai_compat')) return reply(chatId, 'API Direta (DeepSeek) não está configurada.', true);
+      const a = arg.toLowerCase(); const want = (a === 'code' || a === 'claude') ? 'claude' : (a === 'agy' || a === 'antigravity') ? 'antigravity' : (a === 'oc' || a === 'opencode') ? 'opencode' : (a === 'cp' || a === 'gh' || a === 'github' || a === 'copilot') ? 'copilot' : (a === 'ollama' || a === 'cloud') ? 'ollama' : (a === 'deepseek' || a === 'ds') ? 'deepseek' : (a === 'byom' || a === 'compat' || a === 'openai_compat') ? 'openai_compat' : a;
+      if (!PROVIDERS[want]) return reply(chatId, 'Provedor inválido. Opções: claude, antigravity, copilot, opencode, deepseek, ollama, openai_compat.', true);
+      if (want === 'deepseek' && !isProviderAvailable('deepseek')) return reply(chatId, 'DeepSeek (Claude Code) não está configurado (verifique o binário claude e a chave deepseek_api_key no cofre).', true);
+      if (want === 'openai_compat' && !isProviderAvailable('openai_compat')) return reply(chatId, 'API Direta (BYOM) não está configurada.', true);
       c.provider = want; save();
       return reply(chatId, 'Provedor desta conversa: ' + PROVIDERS[want] + '. Vale a partir da próxima mensagem. Use /new para começar do zero no novo provedor.', true);
     }
     case '/model':
       if (providerOf(c) === 'antigravity') return agyModelCommand(chatId, c, arg, isDefault);
+      if (providerOf(c) === 'deepseek') {
+        if (!arg) {
+          const cur = (runConfig(c).ds && runConfig(c).ds.dsModel) || settings.deepseekModel || DEEPSEEK_DEFAULT_MODEL;
+          return sendChoice(chatId, 'Modelo DeepSeek atual: ' + cur + '. Escolha o novo:', [...DEEPSEEK_MODELS.map((m) => [m.label, '/model ' + m.id]), ['Padrão', '/model default']]);
+        }
+        if (isDefault(arg)) { delete c.dsModel; delete c.model; } else { c.dsModel = arg.trim(); c.model = arg.trim(); }
+        save();
+        return reply(chatId, 'Modelo DeepSeek desta conversa: ' + ((runConfig(c).ds && runConfig(c).ds.dsModel) || settings.deepseekModel || DEEPSEEK_DEFAULT_MODEL) + '. Vale a partir da próxima mensagem.', true);
+      }
       if (providerOf(c) === 'ollama') {
         if (!arg) return reply(chatId, 'Modelo Ollama atual: ' + ((runConfig(c).ol && runConfig(c).ol.olModel) || OLLAMA_DEFAULT_MODEL) + '. Use /model <nome>, ex.: /model glm-5.3-flash:cloud, /model kimi-k2.6:cloud, /model default.', true);
         if (isDefault(arg)) { delete c.olModel; delete c.model; } else { c.olModel = arg.trim(); c.model = arg.trim(); }
@@ -2339,6 +2458,14 @@ async function command(chatId, body) {
       return reply(chatId, 'Modelo desta conversa: ' + (runConfig(c).model || 'padrão da conta') + '. Vale a partir da próxima mensagem.', true);
     case '/effort':
       if (providerOf(c) === 'antigravity') return agyEffortCommand(chatId, c, arg, isDefault);
+      if (providerOf(c) === 'deepseek') {
+        if (!arg) return sendChoice(chatId, 'Esforço DeepSeek atual: ' + (runConfig(c).effort || 'padrão') + '. Escolha o novo:', [...DEEPSEEK_EFFORTS.map((e) => [e, '/effort ' + e]), ['Padrão', '/effort default']]);
+        if (isDefault(arg)) delete c.effort;
+        else if (DEEPSEEK_EFFORTS.includes(arg.toLowerCase())) c.effort = arg.toLowerCase();
+        else return reply(chatId, 'Nível inválido para DeepSeek. Opções: ' + DEEPSEEK_EFFORTS.join(', ') + ', default.', true);
+        save();
+        return reply(chatId, 'Esforço desta conversa (DeepSeek): ' + (runConfig(c).effort || 'padrão') + '.', true);
+      }
       if (!arg) return sendChoice(chatId, 'Esforço atual: ' + (runConfig(c).effort || 'padrão') + '. Escolha o novo:', EFFORT_CHOICES);
       if (isDefault(arg)) delete c.effort;
       else if (EFFORTS.includes(arg.toLowerCase())) c.effort = arg.toLowerCase();
@@ -2382,7 +2509,15 @@ async function command(chatId, body) {
         'Sessão: ' + ((c[sessionKey(providerOf(c))] || '').slice(0, 8) || 'nenhuma (próxima mensagem inicia uma)') + (c.lastProvider && c.lastProvider !== providerOf(c) ? ' | última resposta: ' + PROVIDERS[c.lastProvider] + ' (contexto será repassado)' : ''),
         providerOf(c) === 'antigravity'
           ? 'Modelo: ' + agyModelLabel(c) + ' | Esforço: ' + (c.agyEffort || 'padrão') + ' | enviado ao agy: ' + (resolveAgyRun(c).model || 'padrão')
-          : 'Modelo: ' + (runConfig(c).model || 'padrão da conta') + ' | Esforço: ' + (runConfig(c).effort || 'padrão'),
+          : providerOf(c) === 'deepseek'
+            ? 'Modelo: ' + ((runConfig(c).ds && runConfig(c).ds.dsModel) || settings.deepseekModel || DEEPSEEK_DEFAULT_MODEL) + ' | Esforço: ' + (runConfig(c).effort || 'padrão')
+            : providerOf(c) === 'ollama'
+              ? 'Modelo: ' + ((runConfig(c).ol && runConfig(c).ol.olModel) || settings.ollamaModel || OLLAMA_DEFAULT_MODEL)
+              : providerOf(c) === 'copilot'
+                ? 'Modelo: ' + ((runConfig(c).cp && runConfig(c).cp.cpModel) || settings.copilotModel || COPILOT_DEFAULT_MODEL) + ' | Esforço: ' + (runConfig(c).effort || 'padrão')
+                : providerOf(c) === 'opencode'
+                  ? 'Modelo: ' + (runConfig(c).oc.ocModel || settings.opencodeModel || OPENCODE_DEFAULT_MODEL)
+                  : 'Modelo: ' + (runConfig(c).model || 'padrão da conta') + ' | Esforço: ' + (runConfig(c).effort || 'padrão'),
         'Permissões: ' + PERMISSION_MODE + ' | ai-memory: ' + aiMemory.status,
         r ? 'Em andamento há ' + fmtDur(Date.now() - r.started) + ': "' + r.prompt + '"' : 'Ocioso',
         q ? 'Na fila: ' + q : '',
@@ -2393,13 +2528,18 @@ async function command(chatId, body) {
     case '/usage': {
       const t = c.totals || { runs: 0, cost: 0, ms: 0, errors: 0 };
       const sp = monthlySpendSummary();
-      return reply(chatId, [
+      const dsBal = await fetchDeepSeekBalance();
+      const lines = [
         '*Uso desta conversa*',
         'Execuções: ' + t.runs + ' (com erro: ' + t.errors + ')',
         'Tempo total: ' + fmtDur(t.ms),
         'Custo estimado: USD ' + t.cost.toFixed(4),
         'Gasto no mês (' + sp.month + '): USD ' + sp.monthSpendUsd.toFixed(2) + (sp.monthlyLimitUsd > 0 ? ' / USD ' + sp.monthlyLimitUsd.toFixed(2) : '') + ' (projeção: USD ' + sp.monthForecastUsd.toFixed(2) + ')',
-      ].join('\n'), true);
+      ];
+      if (dsBal && dsBal.ok) {
+        lines.push('Saldo DeepSeek: ' + dsBal.currency + ' ' + dsBal.totalBalance.toFixed(2) + (dsBal.isAvailable ? '' : ' (indisponível)'));
+      }
+      return reply(chatId, lines.join('\n'), true);
     }
     case '/log': {
       const n = Math.min(Math.max(parseInt(arg, 10) || 5, 1), 20);
@@ -2488,23 +2628,25 @@ async function handleWebCommandRaw(chatId, body) {
     case '/session': case '/sessions':
       return out('`/session` é um comando do WhatsApp e do Telegram. Aqui no painel, as sessões dessas conversas aparecem na lista de conversas (com o ícone do canal): basta abrir uma para ver o histórico e continuar.');
     case '/help':
-      return out('**Comandos disponíveis no Chat Web:**\n- `/new` — inicia nova sessão limpa\n- `/status` — mostra bot, provedor, modelo e fila\n- `/usage` — uso desta conversa e gasto do mês\n- `/log [n]` — últimas execuções\n- `/provider <claude|antigravity|copilot|opencode|openai_compat>` — troca provedor\n- `/model <id|default>` — troca modelo\n- `/effort <low|medium|high|xhigh|max|default>` — troca esforço\n- `/bot <nome>` — troca bot da conversa\n- `/stop` — interrompe execução atual\n- `/schedules` — lista agendamentos desta conversa\n- `/council <pergunta>` — consulta múltiplos modelos em paralelo e sintetiza\n- `/<slug-da-skill>` — executa uma skill');
+      return out('**Comandos disponíveis no Chat Web:**\n- `/new` — inicia nova sessão limpa\n- `/status` — mostra bot, provedor, modelo e fila\n- `/usage` — uso desta conversa, gasto do mês e saldo DeepSeek\n- `/log [n]` — últimas execuções\n- `/provider <claude|antigravity|copilot|opencode|deepseek|ollama|openai_compat>` — troca provedor\n- `/model <id|default>` — troca modelo\n- `/effort <low|medium|high|xhigh|max|default>` — troca esforço\n- `/bot <nome>` — troca bot da conversa\n- `/stop` — interrompe execução atual\n- `/schedules` — lista agendamentos desta conversa\n- `/council <pergunta>` — consulta múltiplos modelos em paralelo e sintetiza\n- `/<slug-da-skill>` — executa uma skill');
     case '/new':
       resetSessions(c); save();
       return out('Nova conversa iniciada com **' + botLabel(botOf(c)) + '**. Provedor: ' + PROVIDERS[providerOf(c)] + '.');
     case '/provider': {
-      if (!arg) return out('Provedor atual: **' + PROVIDERS[providerOf(c)] + '**. Use `/provider claude`, `/provider antigravity`, `/provider copilot`, `/provider opencode`, `/provider ollama` ou `/provider openai_compat`.');
+      if (!arg) return out('Provedor atual: **' + PROVIDERS[providerOf(c)] + '**. Use `/provider claude`, `/provider antigravity`, `/provider copilot`, `/provider opencode`, `/provider deepseek`, `/provider ollama` ou `/provider openai_compat`.');
       const a = arg.toLowerCase();
-      const want = (a === 'code' || a === 'claude') ? 'claude' : (a === 'agy' || a === 'antigravity') ? 'antigravity' : (a === 'oc' || a === 'opencode') ? 'opencode' : (a === 'cp' || a === 'gh' || a === 'github' || a === 'copilot') ? 'copilot' : (a === 'ollama' || a === 'cloud') ? 'ollama' : (a === 'deepseek' || a === 'ds' || a === 'byom' || a === 'compat' || a === 'openai_compat') ? 'openai_compat' : a;
-      if (!PROVIDERS[want]) return out('Provedor inválido. Opções: `claude`, `antigravity`, `copilot`, `opencode`, `ollama`, `openai_compat`.');
+      const want = (a === 'code' || a === 'claude') ? 'claude' : (a === 'agy' || a === 'antigravity') ? 'antigravity' : (a === 'oc' || a === 'opencode') ? 'opencode' : (a === 'cp' || a === 'gh' || a === 'github' || a === 'copilot') ? 'copilot' : (a === 'ollama' || a === 'cloud') ? 'ollama' : (a === 'deepseek' || a === 'ds') ? 'deepseek' : (a === 'byom' || a === 'compat' || a === 'openai_compat') ? 'openai_compat' : a;
+      if (!PROVIDERS[want]) return out('Provedor inválido. Opções: `claude`, `antigravity`, `copilot`, `opencode`, `deepseek`, `ollama`, `openai_compat`.');
+      if (want === 'deepseek' && !isProviderAvailable('deepseek')) return out('DeepSeek (Claude Code) não está configurado (verifique o binário `claude` e a chave `deepseek_api_key` no cofre).');
       c.provider = want; save();
       return out('Provedor desta conversa alterado para **' + PROVIDERS[want] + '** (vale a partir da próxima mensagem).');
     }
     case '/model': {
       const p = providerOf(c);
-      if (!arg) return out('Modelo atual (' + PROVIDERS[p] + '): `' + (p === 'antigravity' ? (c.agyModel || 'padrão') : p === 'opencode' ? (runConfig(c).oc.ocModel || OPENCODE_DEFAULT_MODEL) : p === 'copilot' ? ((runConfig(c).cp && runConfig(c).cp.cpModel) || COPILOT_DEFAULT_MODEL) : p === 'ollama' ? ((runConfig(c).ol && runConfig(c).ol.olModel) || OLLAMA_DEFAULT_MODEL) : (runConfig(c).model || 'padrão')) + '`.');
+      if (!arg) return out('Modelo atual (' + PROVIDERS[p] + '): `' + (p === 'antigravity' ? (c.agyModel || 'padrão') : p === 'opencode' ? (runConfig(c).oc.ocModel || OPENCODE_DEFAULT_MODEL) : p === 'copilot' ? ((runConfig(c).cp && runConfig(c).cp.cpModel) || COPILOT_DEFAULT_MODEL) : p === 'deepseek' ? ((runConfig(c).ds && runConfig(c).ds.dsModel) || settings.deepseekModel || DEEPSEEK_DEFAULT_MODEL) : p === 'ollama' ? ((runConfig(c).ol && runConfig(c).ol.olModel) || OLLAMA_DEFAULT_MODEL) : (runConfig(c).model || 'padrão')) + '`.');
       if (p === 'antigravity') { if (isDefault(arg)) delete c.agyModel; else c.agyModel = arg; }
       else if (p === 'opencode') { if (isDefault(arg)) { delete c.ocModel; delete c.model; } else { c.ocModel = arg; c.model = arg; } }
+      else if (p === 'deepseek') { if (isDefault(arg)) { delete c.dsModel; delete c.model; } else { c.dsModel = arg; c.model = arg; } }
       else if (p === 'ollama') { if (isDefault(arg)) { delete c.olModel; delete c.model; } else { c.olModel = arg; c.model = arg; } }
       else if (p === 'copilot') { if (isDefault(arg)) { delete c.cpModel; delete c.model; } else { c.cpModel = arg; c.model = arg; } }
       else { if (isDefault(arg)) delete c.model; else c.model = arg; }
@@ -2512,10 +2654,12 @@ async function handleWebCommandRaw(chatId, body) {
       return out('Modelo atualizado para `' + (isDefault(arg) ? 'padrão' : arg) + '`.');
     }
     case '/effort': {
-      if (!arg) return out('Esforço atual: `' + (providerOf(c) === 'antigravity' ? (c.agyEffort || 'padrão') : (runConfig(c).effort || 'padrão')) + '`.');
+      const p = providerOf(c);
+      if (!arg) return out('Esforço atual: `' + (p === 'antigravity' ? (c.agyEffort || 'padrão') : (runConfig(c).effort || 'padrão')) + '`.');
+      const allowedEfforts = p === 'deepseek' ? DEEPSEEK_EFFORTS : EFFORTS;
       if (isDefault(arg)) { delete c.effort; delete c.agyEffort; }
-      else if (EFFORTS.includes(arg.toLowerCase())) { if (providerOf(c) === 'antigravity') c.agyEffort = arg.toLowerCase(); else c.effort = arg.toLowerCase(); }
-      else return out('Esforço inválido. Use: ' + EFFORTS.join(', ') + ' ou `default`.');
+      else if (allowedEfforts.includes(arg.toLowerCase())) { if (p === 'antigravity') c.agyEffort = arg.toLowerCase(); else c.effort = arg.toLowerCase(); }
+      else return out('Esforço inválido. Use: ' + allowedEfforts.join(', ') + ' ou `default`.');
       save();
       return out('Esforço atualizado para `' + (isDefault(arg) ? 'padrão' : arg.toLowerCase()) + '`.');
     }
@@ -2538,11 +2682,19 @@ async function handleWebCommandRaw(chatId, body) {
     case '/status': {
       const r = running.get(chatId);
       const t = c.totals;
+      const p = providerOf(c);
+      const cfg = runConfig(c);
+      const effModel = p === 'antigravity' ? (c.agyModel || 'padrão')
+        : p === 'deepseek' ? ((cfg.ds && cfg.ds.dsModel) || settings.deepseekModel || DEEPSEEK_DEFAULT_MODEL)
+        : p === 'ollama' ? ((cfg.ol && cfg.ol.olModel) || settings.ollamaModel || OLLAMA_DEFAULT_MODEL)
+        : p === 'copilot' ? ((cfg.cp && cfg.cp.cpModel) || settings.copilotModel || COPILOT_DEFAULT_MODEL)
+        : p === 'opencode' ? (cfg.oc.ocModel || settings.opencodeModel || OPENCODE_DEFAULT_MODEL)
+        : (cfg.model || 'padrão');
       return out([
         '### Status',
         '- **Bot:** ' + botLabel(botOf(c)),
-        '- **Provedor:** ' + PROVIDERS[providerOf(c)],
-        '- **Modelo:** `' + (runConfig(c).model || runConfig(c).oc.ocModel || c.agyModel || 'padrão') + '`',
+        '- **Provedor:** ' + PROVIDERS[p],
+        '- **Modelo:** `' + effModel + '`',
         '- **Failover:** ' + (settings.routing && settings.routing.enabled ? 'ativo' : 'desligado'),
         '- **ai-memory:** `' + aiMemory.status + '`',
         '- **Estado:** ' + (r ? 'em andamento há ' + fmtDur(Date.now() - r.started) : 'ocioso'),
@@ -2552,7 +2704,9 @@ async function handleWebCommandRaw(chatId, body) {
     case '/usage': {
       const t = c.totals || { runs: 0, cost: 0, ms: 0, errors: 0 };
       const sp = monthlySpendSummary();
-      return out('### Uso\n- **Nesta conversa:** ' + t.runs + ' execuções, ' + fmtDur(t.ms) + ', USD ' + t.cost.toFixed(4) + '\n- **No mês (' + sp.month + '):** USD ' + sp.monthSpendUsd.toFixed(2) + (sp.monthlyLimitUsd > 0 ? ' / USD ' + sp.monthlyLimitUsd.toFixed(2) : '') + ' (projeção USD ' + sp.monthForecastUsd.toFixed(2) + ')');
+      const dsBal = await fetchDeepSeekBalance();
+      const balLine = (dsBal && dsBal.ok) ? ('\n- **Saldo DeepSeek:** ' + dsBal.currency + ' ' + dsBal.totalBalance.toFixed(2) + (dsBal.isAvailable ? '' : ' (indisponível)')) : '';
+      return out('### Uso\n- **Nesta conversa:** ' + t.runs + ' execuções, ' + fmtDur(t.ms) + ', USD ' + t.cost.toFixed(4) + '\n- **No mês (' + sp.month + '):** USD ' + sp.monthSpendUsd.toFixed(2) + (sp.monthlyLimitUsd > 0 ? ' / USD ' + sp.monthlyLimitUsd.toFixed(2) : '') + ' (projeção USD ' + sp.monthForecastUsd.toFixed(2) + ')' + balLine);
     }
     case '/log': {
       const n = Math.min(Math.max(parseInt(arg, 10) || 5, 1), 20);
@@ -2785,10 +2939,10 @@ function enqueueWhatsAppPrompt(chatId, number, body) {
 // a provider-independent transcript (c.transcript, with a sequence number per entry); every saved session remembers
 // the sequence it is in sync with (store.sessSeq[key]). A session that is behind gets the missing turns injected;
 // a fresh session gets the recent transcript.
-const SESSION_KEYS = ['session', 'agySession', 'ocSession', 'olSession', 'cpSession', 'compatSession'];
+const SESSION_KEYS = ['session', 'agySession', 'ocSession', 'olSession', 'cpSession', 'dsSession', 'compatSession'];
 function sessionKey(prov) {
   return prov === 'antigravity' ? 'agySession' : prov === 'opencode' ? 'ocSession' : prov === 'copilot' ? 'cpSession'
-    : prov === 'ollama' ? 'olSession' : prov === 'openai_compat' ? 'compatSession' : 'session';
+    : prov === 'deepseek' ? 'dsSession' : prov === 'ollama' ? 'olSession' : prov === 'openai_compat' ? 'compatSession' : 'session';
 }
 // /new, reset, bot change: drops every provider session (and, unless keepTranscript, the shared transcript).
 function resetSessions(c, keepTranscript) {
@@ -2804,7 +2958,7 @@ function resetSessions(c, keepTranscript) {
 // Writing in the panel: an archived mirror is a plain web chat resuming its frozen session ids; the live mirror
 // runs on the origin's queue with the origin's sessions copied in before and back out after the turn.
 const SESSION_STATE_KEYS = [...SESSION_KEYS, 'sessSeq', 'sessProv', 'transcript', 'tseq', 'lastProvider', 'botSessions'];
-const CHAT_CONFIG_KEYS = ['bot', 'provider', 'model', 'effort', 'agyModel', 'agyEffort', 'ocModel', 'olModel', 'cpModel'];
+const CHAT_CONFIG_KEYS = ['bot', 'provider', 'model', 'effort', 'agyModel', 'agyEffort', 'ocModel', 'olModel', 'cpModel', 'dsModel'];
 const SESSION_LIST_MAX = 10;
 const mirrorChannel = (id) => (isTelegram(id) ? 'telegram' : isWhatsApp(id) && !String(id).endsWith('@g.us') ? 'whatsapp' : '');
 const isMirrorable = (id) => Boolean(mirrorChannel(id));
@@ -3122,7 +3276,7 @@ function startAsk(targetId, body) {
   if (target.id === DEFAULT_BOT) delete dc.bot; else dc.bot = target.id;
   Object.assign(dc, { depth, from, title: botLabel(target) + ' ← ' + chatView(from).title });
   const caller = bots[callerBot] || {};
-  for (const k of ['provider', 'model', 'effort', 'agyModel', 'agyEffort']) {
+  for (const k of ['provider', 'model', 'effort', 'agyModel', 'agyEffort', 'dsModel']) {
     if (!target[k]) {
       const inherited = fc[k] || caller[k];
       if (inherited) dc[k] = inherited; else delete dc[k];
@@ -5773,7 +5927,7 @@ function startTaskSession(b) {
   const tc = chat(cid);
   tc.title = 'Tarefa: ' + title;
   if (botId !== DEFAULT_BOT) tc.bot = botId;
-  for (const k of ['provider', 'model', 'effort', 'agyModel', 'agyEffort']) {
+  for (const k of ['provider', 'model', 'effort', 'agyModel', 'agyEffort', 'dsModel']) {
     if (pc && pc[k]) tc[k] = pc[k];
   }
   tc.created = new Date().toISOString();
@@ -8965,9 +9119,49 @@ const dayKey = (d) => new Intl.DateTimeFormat('en-CA', { timeZone: TZ, year: 'nu
 const HOME_DIR = env.HOME || '/tmp';
 const readJson = (f) => { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return null; } };
 
-const usageCache = { claude: null, agy: null, agyProject: null, claudeBlockedUntil: 0, copilot: null };
+const usageCache = { claude: null, agy: null, agyProject: null, claudeBlockedUntil: 0, copilot: null, deepseekBalance: null };
 const CLAUDE_USAGE_TTL = 5 * 60000; // the oauth/usage endpoint rate-limits hard: poll at most every 5 min
 const COPILOT_USAGE_TTL = 2 * 60000;
+const DEEPSEEK_BALANCE_TTL = 60000;
+async function fetchDeepSeekBalance() {
+  const apiKey = deepseekApiKey();
+  if (!apiKey) {
+    usageCache.deepseekBalance = null;
+    return null;
+  }
+  const keyHash = crypto.createHash('sha256').update(apiKey).digest('hex').slice(0, 12);
+  const c = usageCache.deepseekBalance;
+  if (c && c.keyHash === keyHash && Date.now() - c.t < DEEPSEEK_BALANCE_TTL) return c.v;
+  let v;
+  try {
+    const url = env.DEEPSEEK_BALANCE_URL || (DEEPSEEK_API_URL + '/user/balance');
+    const r = await fetch(url, {
+      signal: AbortSignal.timeout(10000),
+      headers: { Authorization: 'Bearer ' + apiKey, Accept: 'application/json' },
+    });
+    if (!r.ok) throw new Error('DeepSeek saldo: HTTP ' + r.status);
+    const j = await r.json();
+    const infos = Array.isArray(j && j.balance_infos) ? j.balance_infos : [];
+    const info = infos.find((x) => x && String(x.currency || '').toUpperCase() === 'USD') || infos[0] || {};
+    v = {
+      ok: true,
+      isAvailable: Boolean(j && j.is_available),
+      currency: String(info.currency || 'USD'),
+      totalBalance: Number(info.total_balance) || 0,
+      toppedUpBalance: Number(info.topped_up_balance) || 0,
+      grantedBalance: Number(info.granted_balance) || 0,
+      fetchedAt: new Date().toISOString(),
+    };
+  } catch (e) {
+    v = {
+      ok: false,
+      error: e.message,
+      fetchedAt: new Date().toISOString(),
+    };
+  }
+  usageCache.deepseekBalance = { t: Date.now(), keyHash, v };
+  return v;
+}
 const CLAUDE_CRED_FILE = path.join(HOME_DIR, '.claude', '.credentials.json');
 const CLAUDE_OAUTH_CLIENT_ID = '9d1c250a-e61b-44d9-88ed-5944d1962f5e';
 // Refreshes ~/.claude/.credentials.json with its refreshToken. Runs use CLAUDE_CODE_OAUTH_TOKEN, so nothing
@@ -9489,7 +9683,7 @@ function claudeTranscriptDays() {
         const msg = j.message, u = msg?.usage;
         if (j.type !== 'assistant' || !u || !j.timestamp || (msg.id && seen.has(msg.id))) continue;
         if (msg.id) seen.add(msg.id);
-        if (msg.model === '<synthetic>') continue;
+        if (msg.model === '<synthetic>' || /^deepseek/i.test(String(msg.model || '')) || /:cloud(?![\s\S])/i.test(String(msg.model || ''))) continue;
         const d = (per[dayKey(j.timestamp)] ||= { in: 0, out: 0, cacheRead: 0, msgs: 0 });
         d.in += (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0); d.out += u.output_tokens || 0; d.cacheRead += u.cache_read_input_tokens || 0; d.msgs += 1;
       }
@@ -9513,7 +9707,9 @@ function monthlySpendSummary() {
       if (j.at && dayKey(j.at).startsWith(ym)) {
         const lineCost = (j.provider === 'antigravity' && !(Number(j.cost) > 0))
           ? estimateAgyCost(j.model, { input_tokens: j.in, output_tokens: j.out, cache_read_tokens: j.cacheRead })
-          : (Number(j.cost) || 0);
+          : (j.provider === 'deepseek' && !(Number(j.cost) > 0))
+            ? estimateDeepSeekCost(j.model, { input_tokens: j.in, output_tokens: j.out, cache_read_input_tokens: j.cacheRead }, j.at)
+            : (Number(j.cost) || 0);
         monthSpendUsd += lineCost;
         monthRuns += 1;
       }
@@ -9577,11 +9773,12 @@ function auditCsv(limit = 500) {
 }
 
 async function usageReport(nDays = 56) {
-  const [claude, antigravity, copilotLim, ocInstalled] = await Promise.all([
+  const [claude, antigravity, copilotLim, ocInstalled, deepseekBalance] = await Promise.all([
     claudeLimits(),
     agyLimits(),
     copilotLimits(),
     isCliBinInstalled(OPENCODE_BIN, 'oc'),
+    fetchDeepSeekBalance(),
   ]);
   const tdays = claudeTranscriptDays();
   const cpDb = copilotDbHistory();
@@ -9596,7 +9793,9 @@ async function usageReport(nDays = 56) {
       const d = ((log[dayKey(j.at)] ||= {})[j.provider] ||= { runs: 0, cost: 0, ms: 0, in: 0, out: 0, cacheRead: 0, aiu: 0, premiumRequests: 0, models: new Set() });
       const lineCost = (j.provider === 'antigravity' && !(Number(j.cost) > 0))
         ? estimateAgyCost(j.model, { input_tokens: j.in, output_tokens: j.out, cache_read_tokens: j.cacheRead })
-        : (Number(j.cost) || 0);
+        : (j.provider === 'deepseek' && !(Number(j.cost) > 0))
+          ? estimateDeepSeekCost(j.model, { input_tokens: j.in, output_tokens: j.out, cache_read_input_tokens: j.cacheRead }, j.at)
+          : (Number(j.cost) || 0);
       d.runs += 1; d.cost += lineCost; d.ms += j.ms || 0; d.in += j.in || 0; d.out += j.out || 0; d.cacheRead += j.cacheRead || 0;
       d.aiu += Number(j.aiu) || 0; d.premiumRequests += Number(j.premiumRequests) || 0;
       if (j.model) d.models.add(String(j.model));
@@ -9613,7 +9812,7 @@ async function usageReport(nDays = 56) {
   const providers = providerStats();
   for (let i = nDays - 1; i >= 0; i--) {
     const date = dayKey(Date.now() - i * 86400000);
-    const tc = tdays[date], lc = log[date]?.claude, la = log[date]?.antigravity, lcp = log[date]?.copilot, loc = log[date]?.opencode;
+    const tc = tdays[date], lc = log[date]?.claude, la = log[date]?.antigravity, lcp = log[date]?.copilot, loc = log[date]?.opencode, lds = log[date]?.deepseek;
     const cpDay = cpDb.days[date];
     const ocDay = ocDb.days[date];
     const dayProviders = providerStats();
@@ -9627,9 +9826,9 @@ async function usageReport(nDays = 56) {
       dayProviders[id].credits = Math.round((stats.aiu || 0) * 100) / 100;
       dayProviders[id].telemetry.runs = true;
       dayProviders[id].telemetry.tokens = (stats.in || 0) > 0 || (stats.out || 0) > 0 || (stats.cacheRead || 0) > 0;
-      dayProviders[id].telemetry.cost = id === 'claude' || id === 'antigravity' || id === 'opencode';
+      dayProviders[id].telemetry.cost = id === 'claude' || id === 'antigravity' || id === 'opencode' || id === 'deepseek';
       dayProviders[id].telemetry.credits = (stats.aiu || 0) > 0;
-      dayProviders[id].costEstimated = id === 'antigravity';
+      dayProviders[id].costEstimated = id === 'antigravity' || id === 'deepseek';
     }
     if (tc) {
       dayProviders.claude.tokens = Math.max(dayProviders.claude.tokens, tc.in + tc.out);
@@ -9718,6 +9917,13 @@ async function usageReport(nDays = 56) {
         msgs: dayProviders.opencode.msgs,
         cost: dayProviders.opencode.cost,
       },
+      deepseek: {
+        tokens: lds ? lds.in + lds.out : 0,
+        out: lds?.out || 0,
+        cacheRead: lds?.cacheRead || 0,
+        runs: lds?.runs || 0,
+        cost: Math.round((lds?.cost || 0) * 1000000) / 1000000,
+      },
       providers: dayProviders });
   }
   for (const id of Object.keys(providers)) {
@@ -9793,6 +9999,7 @@ async function usageReport(nDays = 56) {
     antigravity,
     copilot,
     opencode,
+    deepseekBalance,
     providers,
     days,
     tz: TZ,
@@ -9802,6 +10009,7 @@ async function usageReport(nDays = 56) {
       antigravity: agySince,
       copilot: cpDb.since || firstByProvider.copilot || null,
       opencode: ocDb.since || firstByProvider.opencode || null,
+      deepseek: firstByProvider.deepseek || null,
     },
   };
 }
@@ -11643,6 +11851,7 @@ async function providersInfo() {
   const cat = agyInstalled ? await refreshAgyCatalog(false) : { models: [] };
   const compat = compatConfig();
   const cpTok = await getCopilotToken();
+  const dsKey = deepseekApiKey();
   return {
     defaultProvider: settings.defaultProvider || 'claude',
     providers: [
@@ -11660,6 +11869,10 @@ async function providersInfo() {
       { id: 'opencode', name: PROVIDERS.opencode, installed: Boolean(versionCache.oc), version: versionCache.oc,
         auth: 'Modelos gratuitos do OpenCode (sem chave)', authKind: 'none',
         models: (await openCodeModels()).map((m) => ({ id: m, label: m })), defaultModel: settings.opencodeModel || OPENCODE_DEFAULT_MODEL },
+      { id: 'deepseek', name: PROVIDERS.deepseek, installed: Boolean(versionCache.claude && dsKey), version: versionCache.claude ? ('Claude Code ' + versionCache.claude) : 'claude não instalado',
+        auth: dsKey ? (secrets[secretSlug('deepseek_api_key')] ? 'Cofre AES-GCM (deepseek_api_key)' : 'Variável de ambiente (DEEPSEEK_API_KEY)') : 'sem chave (salve deepseek_api_key no cofre)',
+        authKind: dsKey ? 'apikey' : 'none',
+        models: DEEPSEEK_MODELS, efforts: DEEPSEEK_EFFORTS, defaultModel: settings.deepseekModel || DEEPSEEK_DEFAULT_MODEL, permissionMode: PERMISSION_MODE },
       { id: 'openai_compat', name: PROVIDERS.openai_compat, installed: Boolean(compat.enabled), version: compat.baseUrl || 'não configurado',
         auth: compat.apiKey ? 'Cofre AES-GCM (' + compat.secretName + ')' : 'sem chave (ex.: Ollama local)',
         models: compat.models, defaultModel: compat.defaultModel },
@@ -11677,9 +11890,11 @@ function chatView(id) {
     channel: isWeb(id) ? (c.channel || 'web') : isTelegram(id) ? 'telegram' : isDeleg(id) ? 'delegation' : 'whatsapp',
     origin: c.origin || '', live: Boolean(isWeb(id) && liveOrigin(id)), mirror: (!isWeb(id) && c.mirror) || '', updated: isWeb(id) ? mirrorActivity(id) : '',
     members: Array.isArray(c.members) ? c.members : [], title: c.title || (isWeb(id) ? 'Conversa web' : id.split('@')[0]),
-    provider: providerOf(c), providerSet: Boolean(c.provider), bot: botOf(c).id, effModel: runConfig(c).model || '', effEffort: runConfig(c).effort || '',
-    model: c.model || '', effort: c.effort || '', agyModel: c.agyModel || '', agyEffort: c.agyEffort || '',
-    session: c.session || '', agySession: c.agySession || '', ocSession: c.ocSession || '', olSession: c.olSession || '', cpSession: c.cpSession || '', created: c.created || '', readAt: c.readAt || '', unread,
+    provider: providerOf(c), providerSet: Boolean(c.provider), bot: botOf(c).id,
+    effModel: providerOf(c) === 'deepseek' ? ((runConfig(c).ds && runConfig(c).ds.dsModel) || settings.deepseekModel || DEEPSEEK_DEFAULT_MODEL) : (runConfig(c).model || ''),
+    effEffort: runConfig(c).effort || '',
+    model: c.model || '', effort: c.effort || '', agyModel: c.agyModel || '', agyEffort: c.agyEffort || '', dsModel: c.dsModel || '',
+    session: c.session || '', agySession: c.agySession || '', ocSession: c.ocSession || '', olSession: c.olSession || '', cpSession: c.cpSession || '', dsSession: c.dsSession || '', created: c.created || '', readAt: c.readAt || '', unread,
     pinned: Boolean(c.pinned), archived: Boolean(c.archived),
     totals: c.totals || { runs: 0, cost: 0, ms: 0, errors: 0 }, runs: c.runs || [], lastUsage: c.lastUsage || null,
     running: r ? { started: r.started, prompt: r.prompt } : null,
@@ -12235,7 +12450,7 @@ async function handleAdmin(req, res, u, raw) {
     if (a === 'providers' && m === 'GET') return send(200, await providersInfo());
     if (a === 'settings' && m === 'GET') return send(200, safeSettingsView());
     if (a === 'settings' && m === 'PUT') {
-      for (const k of ['defaultProvider', 'claudeModel', 'claudeEffort', 'copilotModel']) {
+      for (const k of ['defaultProvider', 'claudeModel', 'claudeEffort', 'copilotModel', 'deepseekModel']) {
         if (!(k in body)) continue;
         if (!body[k]) delete settings[k]; else settings[k] = String(body[k]);
       }
@@ -12429,7 +12644,8 @@ async function handleAdmin(req, res, u, raw) {
       if (!chats[b]) return send(404, { error: 'conversa não encontrada' });
       const c = chats[b];
       if ('provider' in body) { if (body.provider && !PROVIDERS[body.provider]) throw new Error('provedor inválido'); if (body.provider) c.provider = body.provider; else delete c.provider; }
-      for (const k of ['model', 'effort', 'agyModel', 'agyEffort', 'title']) if (k in body) { if (body[k]) c[k] = String(body[k]); else delete c[k]; }
+      for (const k of ['model', 'effort', 'agyModel', 'agyEffort', 'dsModel', 'title']) if (k in body) { if (body[k]) c[k] = String(body[k]); else delete c[k]; }
+      if ('model' in body && !('dsModel' in body) && providerOf(c) === 'deepseek') { if (body.model) c.dsModel = String(body.model); else delete c.dsModel; }
       if ('title' in body) { delete c.titleAuto; if (body.title) c.titleManual = true; else { delete c.titleManual; delete c.titleGenerated; } } // manual edit is never overwritten
       if (c.effort && !EFFORTS.includes(c.effort)) { delete c.effort; throw new Error('esforço inválido'); }
       if ('members' in body) {
@@ -12473,7 +12689,8 @@ async function handleAdmin(req, res, u, raw) {
       const c = chat(id);
       c.title = body.title || 'Nova conversa'; c.created = new Date().toISOString();
       if (body.provider && PROVIDERS[body.provider]) c.provider = body.provider;
-      for (const k of ['model', 'effort', 'agyModel', 'agyEffort']) if (body[k]) c[k] = String(body[k]);
+      for (const k of ['model', 'effort', 'agyModel', 'agyEffort', 'dsModel']) if (body[k]) c[k] = String(body[k]);
+      if (body.model && !body.dsModel && providerOf(c) === 'deepseek') c.dsModel = String(body.model);
       if (body.bot && bots[body.bot] && body.bot !== DEFAULT_BOT) c.bot = body.bot;
       save();
       return send(200, chatView(id));
@@ -13396,6 +13613,14 @@ export {
   getAiCall,
   waitAiCall,
   hangupAiCall,
+  PROVIDERS,
+  DEEPSEEK_MODELS,
+  DEEPSEEK_EFFORTS,
+  DEEPSEEK_PRICING,
+  isDeepSeekPeak,
+  estimateDeepSeekCost,
+  deepseekEnv,
+  sessionKey,
 };
 
 if (env.BRIDGE_IMPORT_ONLY !== '1') {
