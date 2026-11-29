@@ -94,6 +94,23 @@ try {
   check('rejected review -> worker fixes on higher tier', d.status === 'done' && d.answer.includes('CORRIGIDO mod=opus') && d.review && d.review.verdict === 'reprovado' && /corrigido/.test(d.review.fix || ''), d);
   d = await ask('dev', { from: c.id, question: 'outra pergunta curta', continue: true, review: false });
   check('continue:true resumes previous session', /resume=sess-/.test(d.answer) && !d.review, d);
+  // painel: travas por conversa via PATCH /admin/chats/:id e status de roteamento em /admin/settings
+  {
+    const view = async () => (await api('GET', '/chats')).body.find((x) => x.id === c.id);
+    let v = await view();
+    check('chatView exposes locks (default false)', v && v.tierLock === false && v.providerLock === false && v.autoLock === false, v && { t: v.tierLock, p: v.providerLock });
+    let r = await api('PATCH', '/chats/' + c.id, { autoLock: true });
+    check('PATCH autoLock=true sets both', r.status === 200 && r.body.tierLock === true && r.body.providerLock === true && r.body.autoLock === true, r.body);
+    r = await api('PATCH', '/chats/' + c.id, { providerLock: false });
+    check('PATCH providerLock=false keeps tierLock', r.status === 200 && r.body.tierLock === true && r.body.providerLock === false && r.body.autoLock === false, r.body);
+    r = await api('PATCH', '/chats/' + c.id, { tierLock: 'sim' });
+    check('PATCH rejects non-boolean lock', r.status >= 400, r);
+    r = await api('PATCH', '/chats/' + c.id, { autoLock: false });
+    check('PATCH autoLock=false clears both', r.status === 200 && r.body.tierLock === false && r.body.providerLock === false, r.body);
+    const st2 = await api('GET', '/settings');
+    const rs = st2.body.routingStatus;
+    check('settings.routingStatus has provider pressure', rs && rs.providers && rs.providers.claude && typeof rs.providers.claude.pressure === 'number' && typeof rs.providers.claude.active === 'number' && typeof rs.autoTier === 'boolean', rs);
+  }
   // off
   await say(c.id, '/auto off');
   rep = await replies(c.id, 9);
