@@ -270,6 +270,14 @@ function safeSettingsView() {
     lightRouting: false,
     lightProvider: 'opencode',
     lightModel: 'opencode/deepseek-v4.1-flash-free',
+    autoTier: false,
+    autoProvider: false,
+    delegReview: 'auto',
+    delegContinue: false,
+    maxPressure: 85,
+    maxConcurrent: 3,
+    tierModels: TIER_DEFAULTS,
+    tierProviders: TIER_PROVIDERS_DEFAULT,
   }, settings.routing || {});
   out.guestAccess = Array.isArray(settings.guestAccess) ? settings.guestAccess : [];
   out.whatsapp = whatsappView();
@@ -887,7 +895,8 @@ function botPrompt(b, chatId) {
     if (chatId && (c.depth || 0) < MAX_DEPTH) {
       lines.push('DELEGAR PARA OUTRO BOT: quando parte do pedido combinar claramente com a especialidade de outro bot (pela descrição), peça a ele em vez de fazer sozinho, e junte a resposta na sua. Não delegue o que é simples ou que você mesmo resolve bem. Não delegue para você mesmo.\n' +
         '  curl -s -X POST http://127.0.0.1:' + PORT + '/bots/ID_DO_BOT/ask -H "Content-Type: application/json" -d \'{"from":"' + chatId + '","question":"pedido completo e autossuficiente, com todo o contexto necessário","wait":100}\'\n' +
-        '  A resposta é JSON: status "done" traz "answer"; se vier "running", repita: curl -s "http://127.0.0.1:' + PORT + '/asks/ID?wait=100" até terminar. Para textos longos ou com aspas, grave o JSON num arquivo e use --data @arquivo. O usuário vê no painel que você consultou o outro bot.');
+        '  A resposta é JSON: status "done" traz "answer"; se vier "running", repita: curl -s "http://127.0.0.1:' + PORT + '/asks/ID?wait=100" até terminar. Para textos longos ou com aspas, grave o JSON num arquivo e use --data @arquivo. O usuário vê no painel que você consultou o outro bot.\n' +
+        '  CUSTO (opcional no corpo): "tier":"light|standard|heavy" escolhe o MENOR modelo que resolve (light = consulta/recado/tradução curta; standard = tarefa comum de 1-3 passos; heavy = código, arquitetura, debug, multi-etapa). Sem tier, a ponte estima pela pergunta. "review":true faz um modelo um nível acima revisar e, se reprovar, o especialista corrige (padrão: revisa automaticamente entregas do tier standard). Cada pedido abre sessão nova com resumo do histórico; use "continue":true só quando precisar da sessão anterior do especialista (ex.: ajuste fino logo após uma entrega). Prefira um pedido bem completo a vários pedidos pequenos.');
     }
   }
   lines.push('Para mudar as suas próprias instruções quando o usuário pedir ("a partir de agora, sempre..."), rode: curl -s -X PATCH http://127.0.0.1:' + PORT + '/bots/' + b.id + ' -H "Content-Type: application/json" -d \'{"instructions":"texto completo novo"}\' (a versão anterior fica no histórico e pode ser restaurada no painel). Listar bots: curl -s http://127.0.0.1:' + PORT + '/bots');
@@ -2576,14 +2585,118 @@ function isLightPromptText(text) {
   if (/```|http:\/\/|https:\/\/|\/home\/|deploy|git |commit|coolify|criar|editar|escrever|arquivo|codigo|código|bug|fix|ticket|agend|enviar|mandar|email|e-mail|whatsapp/i.test(s)) return false;
   return true;
 }
+// ---------- Auto-tier: smallest model that fits the task, stronger model reviews ----------
+// light = conversa/consulta rápida, standard = tarefa comum (1-3 passos), heavy = código, arquitetura, debug, multi-etapa.
+// Cada provedor mapeia o tier para modelo e/ou esforço (settings.routing.tierModels sobrescreve os padrões).
+const TIERS = ['light', 'standard', 'heavy'];
+const TIER_DEFAULTS = {
+  claude: { light: { model: 'haiku' }, standard: { model: 'sonnet' }, heavy: { model: 'opus' } },
+  antigravity: { light: { effort: 'low' }, standard: { effort: 'medium' }, heavy: { effort: 'high' } },
+};
+const HEAVY_RE = /arquitet|refator|migra[çc]|implement|desenvolv|programa[rç]|c[oó]digo|\bcode\b|debug|bug\b|corrig|\bfix\b|deploy|commit|pull request|endpoint|banco de dados|schema|seguran[çc]a|auditori|investig|diagn[oó]stic|otimiz|performance|teste(s)? (automatizad|e2e|unit)|revis[aã]o (de )?c[oó]digo|planej|estrat[eé]gi|an[aá]lise (completa|profunda|detalhada)|passo a passo|workflow|pipeline/i;
+const STANDARD_RE = /criar|crie|editar|edite|escrev|gerar|gere|resum|traduz|pesquis|busc|procur|verific|confer|agend|enviar|envie|mand[ae]|e-?mail|planilha|arquivo|p[aá]gina|ticket|relat[oó]rio|compar|list[ae]|organiz|configur|instal/i;
+function classifyTier(text) {
+  const s = String(text || '').trim();
+  if (!s) return 'standard';
+  const lines = s.split('\n').filter((l) => /^\s*([-*•]|\d+[.)])\s+/.test(l)).length;
+  if (s.length > 2500 || lines >= 5 || (HEAVY_RE.test(s) && s.length > 60)) return 'heavy';
+  if (s.length <= 220 && !STANDARD_RE.test(s) && !HEAVY_RE.test(s) && !/```|https?:\/\//.test(s)) return 'light';
+  return 'standard';
+}
+const tierUp = (t) => TIERS[Math.min(TIERS.indexOf(t) + 1, TIERS.length - 1)] || 'heavy';
+function tierPick(provider, tier) {
+  const routing = settings.routing || {};
+  const custom = routing.tierModels && routing.tierModels[provider];
+  const pick = (custom && custom[tier]) || (TIER_DEFAULTS[provider] && TIER_DEFAULTS[provider][tier]) || null;
+  if (!pick) return null;
+  return typeof pick === 'string' ? { model: pick } : pick;
+}
+function autoTierOn() { const r = settings.routing || {}; return r.autoTier === true; }
+// /auto [on|off|tier on|off|provider on|off|review auto|always|off|lock|unlock]: liga/desliga o roteamento automático.
+function autoCommand(c, arg) {
+  const r = settings.routing = Object.assign({}, settings.routing || {});
+  const a = String(arg || '').toLowerCase().trim().split(/\s+/).filter(Boolean);
+  const on = (x) => ['on', 'liga', 'ligar', 'sim', 'true', '1'].includes(x);
+  const off = (x) => ['off', 'desliga', 'desligar', 'nao', 'não', 'false', '0'].includes(x);
+  if (a.length === 1 && (on(a[0]) || off(a[0]))) { r.autoTier = on(a[0]); r.autoProvider = on(a[0]); saveSettings(); }
+  else if (a[0] === 'tier' && a[1] && (on(a[1]) || off(a[1]))) { r.autoTier = on(a[1]); saveSettings(); }
+  else if ((a[0] === 'provider' || a[0] === 'provedor') && a[1] && (on(a[1]) || off(a[1]))) { r.autoProvider = on(a[1]); saveSettings(); }
+  else if ((a[0] === 'review' || a[0] === 'revisao' || a[0] === 'revisão') && ['auto', 'always', 'sempre', 'off'].includes(a[1])) { r.delegReview = a[1] === 'sempre' ? 'always' : a[1]; saveSettings(); }
+  else if (a[0] === 'lock' || a[0] === 'fixar') { c.tierLock = true; c.providerLock = true; save(); }
+  else if (a[0] === 'unlock' || a[0] === 'liberar') { delete c.tierLock; delete c.providerLock; save(); }
+  else if (a.length) return 'Uso: /auto on|off · /auto tier on|off · /auto provider on|off · /auto review auto|always|off · /auto lock|unlock (fixa o modelo/provedor só nesta conversa)';
+  refreshProviderPressure();
+  const pr = ['claude', 'antigravity', 'opencode'].map((p) => p + ' ' + Math.round(providerPressure(p)) + '%' + ((providerActive.get(p) || 0) ? ' (' + providerActive.get(p) + ' rodando)' : '')).join(', ');
+  return 'Roteamento automático\n' +
+    '- Modelo por complexidade (tier): ' + (r.autoTier ? 'ligado' : 'desligado') + '\n' +
+    '- Provedor automático: ' + (r.autoProvider ? 'ligado' : 'desligado') + '\n' +
+    '- Revisão das delegações: ' + (r.delegReview || 'auto') + '\n' +
+    '- Esta conversa: ' + (c.tierLock || c.providerLock ? 'fixada (/auto unlock libera)' : 'automática') + '\n' +
+    '- Uso dos limites: ' + pr;
+}
+function autoProviderOn() { const r = settings.routing || {}; return r.autoProvider === true; }
+// Auto-provider: por tier, uma lista de provedores do mais barato ao mais caro. Pula o que não está instalado/logado,
+// o que está perto do limite de uso (janela 5h/semanal) e o que já tem execuções demais rodando agora.
+const TIER_PROVIDERS_DEFAULT = {
+  light: ['opencode', 'antigravity', 'claude'],
+  standard: ['antigravity', 'claude', 'copilot'],
+  heavy: ['claude', 'antigravity'],
+};
+const providerActive = new Map(); // provider -> execuções em andamento
+function refreshProviderPressure() {
+  const stale = (x) => !x || Date.now() - x.t > 5 * 60000;
+  if (stale(usageCache.claude) && !(usageCache.claudeBlockedUntil > Date.now())) claudeLimits().catch(() => {});
+  if (stale(usageCache.agy)) agyLimits().catch(() => {});
+}
+// 0..100: quanto do limite atual o provedor já consumiu (só dados em cache, nunca bloqueia a mensagem).
+function providerPressure(p) {
+  if (p === 'claude') {
+    const v = usageCache.claude && usageCache.claude.v;
+    const lims = (v && v.limits) || [];
+    return Math.max(0, ...lims.filter((l) => l.kind === 'session' || l.kind === 'weekly').map((l) => Number(l.percent) || 0));
+  }
+  if (p === 'antigravity') {
+    const v = usageCache.agy && usageCache.agy.v;
+    const gs = ((v && v.groups) || []).filter((g) => /gemini/i.test(g.label || g.name || ''));
+    return Math.max(0, ...gs.map((g) => (g.percent !== undefined ? Number(g.percent) : 100 - Number(g.remaining || 100)) || 0));
+  }
+  if (p === 'opencode') return openCodeLastLimit && Date.now() - Date.parse(openCodeLastLimit.at) < 30 * 60000 ? 100 : 0;
+  return 0;
+}
+function pickProvider(tier, current, sticky) {
+  const routing = settings.routing || {};
+  const order = (routing.tierProviders && Array.isArray(routing.tierProviders[tier]) && routing.tierProviders[tier].length)
+    ? routing.tierProviders[tier] : TIER_PROVIDERS_DEFAULT[tier] || [current];
+  const maxPress = Number(routing.maxPressure) || 85;
+  const maxConc = Number(routing.maxConcurrent) || 3;
+  const why = [];
+  const ok = (p) => {
+    if (!PROVIDERS[p] || !isProviderAvailable(p)) { why.push(p + ':indisponível'); return false; }
+    const pr = providerPressure(p);
+    if (pr >= maxPress) { why.push(p + ':limite ' + Math.round(pr) + '%'); return false; }
+    if ((providerActive.get(p) || 0) >= maxConc) { why.push(p + ':ocupado'); return false; }
+    return true;
+  };
+  refreshProviderPressure();
+  // Continuidade: mantém o provedor da sessão em curso se ele está entre os 2 mais baratos do tier e saudável.
+  if (sticky && order.slice(0, 2).includes(sticky) && ok(sticky)) return { provider: sticky, reason: 'mantido' };
+  for (const p of order) if (ok(p)) return { provider: p, reason: why.length ? why.join(', ') : 'mais barato' };
+  return { provider: current, reason: 'nenhum elegível (' + why.join(', ') + ')' };
+}
+
 async function invokeProviderOnce(provider, chatId, actualPrompt, cfg, opts, onActivity, onEvent) {
+  providerActive.set(provider, (providerActive.get(provider) || 0) + 1);
+  try { return await invokeProviderRaw(provider, chatId, actualPrompt, cfg, opts, onActivity, onEvent); }
+  finally { providerActive.set(provider, Math.max(0, (providerActive.get(provider) || 1) - 1)); }
+}
+async function invokeProviderRaw(provider, chatId, actualPrompt, cfg, opts, onActivity, onEvent) {
   const isSandboxed = Boolean((cfg.bot && cfg.bot.sandboxed) || opts.sandboxed);
   const effectiveBot = isSandboxed && cfg.bot && !cfg.bot.sandboxed ? { ...cfg.bot, sandboxed: true } : cfg.bot;
   const displayPrompt = opts.displayPrompt || actualPrompt;
   if (provider === 'antigravity') {
     const first = !opts.resume;
     const text = first ? antigravityPrompt(chatId, effectiveBot, 'antigravity') + '\n\n---\n\n' + actualPrompt : actualPrompt;
-    const agyCfg = opts.modelOverride ? { agyModel: opts.modelOverride, agyEffort: '' } : cfg.agy;
+    const agyCfg = opts.modelOverride ? { agyModel: opts.modelOverride, agyEffort: opts.effortOverride || '' } : (opts.effortOverride ? { ...cfg.agy, agyEffort: opts.effortOverride } : cfg.agy);
     const pick = resolveAgyRun(agyCfg);
     return runAntigravity(chatId, text, { model: pick.model, effort: pick.effort, resume: opts.resume, botId: effectiveBot.id, sandboxed: isSandboxed, readOnly: opts.readOnly, displayPrompt }, onActivity, onEvent);
   }
@@ -2626,7 +2739,7 @@ async function invokeProviderOnce(provider, chatId, actualPrompt, cfg, opts, onA
     return runOpenAiCompat(chatId, actualPrompt, { model, resume: opts.resume, bot: effectiveBot, readOnly: opts.readOnly, displayPrompt }, onActivity, onEvent);
   }
   const model = opts.modelOverride || cfg.model;
-  return runClaude(chatId, actualPrompt, { model, effort: cfg.effort, ...opts, bot: effectiveBot, displayPrompt }, onActivity, onEvent);
+  return runClaude(chatId, actualPrompt, { model, effort: opts.effortOverride || cfg.effort, ...opts, bot: effectiveBot, displayPrompt }, onActivity, onEvent);
 }
 
 function makeSpanEventWrapper(traceId, runSpan, openToolSpans, chatId, innerOnEvent) {
@@ -2704,6 +2817,18 @@ async function runAgent(chatId, prompt, opts, onActivity, onEvent) {
     provider = routing.lightProvider;
     if (routing.lightModel) modelOverride = routing.lightModel;
     routedReason = 'light';
+  }
+  // Auto-tier: escolhe o menor modelo compatível com a complexidade (opts.tier explícito vence a heurística).
+  // Não mexe quando o modelo foi forçado (modelOverride) ou quando a conversa fixou o modelo com tierLock.
+  let tier = '';
+  if (!modelOverride && !opts.noRouting && (opts.tier || (autoTierOn() && !c.tierLock && !(cfg.bot && cfg.bot.tierLock)))) {
+    tier = TIERS.includes(opts.tier) ? opts.tier : classifyTier(opts.tierText || opts.basePrompt || prompt);
+    const pick = tierPick(provider, tier);
+    if (pick) {
+      if (pick.model) modelOverride = pick.model;
+      if (pick.effort) opts = { ...opts, effortOverride: pick.effort };
+      routedReason = routedReason || ('tier:' + tier);
+    } else tier = '';
   }
   const sem = !opts.skipSemantic ? await semanticMemoryContext(prompt) : { text: '', hits: [] };
   const actualPrompt = sem.text ? sem.text + prompt : prompt;
@@ -2836,6 +2961,7 @@ async function runAgent(chatId, prompt, opts, onActivity, onEvent) {
       r.provider = r.provider || usedProvider;
       if (fallbackFrom) r.fallbackFrom = fallbackFrom;
       if (routedReason) r.routedReason = routedReason;
+      if (tier) r.tier = tier;
       if (sem.hits.length) r.semanticHits = sem.hits;
     }
     const alertUsd = Number(settings.spending && settings.spending.taskAlertUsd || 0);
@@ -3079,6 +3205,7 @@ const HELP = [
   '/new: começa uma conversa nova (mantém modelo e esforço)',
   '/session: lista as últimas 10 sessões desta conversa; /session N (ou responda com o número) retoma a sessão N. As sessões também aparecem no painel, onde dá para continuar',
   '/status: sessão, modelo, tarefa em andamento e totais',
+  '/auto: modelo e provedor automáticos por complexidade, limites de uso e custo (/auto on, /auto off, /auto lock)',
   '/log [n]: últimas n execuções (padrão 5) com horário, duração, custo e erros',
   '/usage: total de execuções, tempo e custo desta conversa',
   '/provider [claude|antigravity|copilot|opencode|deepseek|ollama|openai_compat]: escolhe quem responde nesta conversa (fica salvo). DeepSeek roda via Claude Code isolado; Copilot usa GitHub Copilot CLI; OpenCode usa modelos gratuitos',
@@ -3393,6 +3520,7 @@ async function command(chatId, body) {
       if (target !== chatId) return reply(chatId, 'Interrompida a tarefa iniciada pelo painel, após ' + fmtDur(Date.now() - r.started) + '.', true);
       return reply(chatId, 'Interrompido após ' + fmtDur(Date.now() - r.started) + '. A conversa continua; mande a próxima mensagem.', true);
     }
+    case '/auto': return reply(chatId, autoCommand(c, arg), true);
     case '/status': {
       const r = running.get(chatId);
       const q = Math.max(0, (pending.get(chatId) || 0) - (r ? 1 : 0));
@@ -3524,7 +3652,7 @@ async function handleWebCommandRaw(chatId, body) {
     case '/session': case '/sessions':
       return out('`/session` é um comando do WhatsApp e do Telegram. Aqui no painel, as sessões dessas conversas aparecem na lista de conversas (com o ícone do canal): basta abrir uma para ver o histórico e continuar.');
     case '/help':
-      return out('**Comandos disponíveis no Chat Web:**\n- `/new` — inicia nova sessão limpa\n- `/status` — mostra bot, provedor, modelo e fila\n- `/usage` — uso desta conversa, gasto do mês e saldo DeepSeek\n- `/log [n]` — últimas execuções\n- `/provider <claude|antigravity|copilot|opencode|deepseek|ollama|openai_compat>` — troca provedor\n- `/model <id|default>` — troca modelo\n- `/effort <low|medium|high|xhigh|max|default>` — troca esforço\n- `/bot <nome>` — troca bot da conversa\n- `/stop` — interrompe execução atual\n- `/schedules` — lista agendamentos desta conversa\n- `/council <pergunta>` — consulta múltiplos modelos em paralelo e sintetiza\n- `/<slug-da-skill>` — executa uma skill');
+      return out('**Comandos disponíveis no Chat Web:**\n- `/new` — inicia nova sessão limpa\n- `/status` — mostra bot, provedor, modelo e fila\n- `/usage` — uso desta conversa, gasto do mês e saldo DeepSeek\n- `/log [n]` — últimas execuções\n- `/provider <claude|antigravity|copilot|opencode|deepseek|ollama|openai_compat>` — troca provedor\n- `/model <id|default>` — troca modelo\n- `/effort <low|medium|high|xhigh|max|default>` — troca esforço\n- `/bot <nome>` — troca bot da conversa\n- `/stop` — interrompe execução atual\n- `/schedules` — lista agendamentos desta conversa\n- `/council <pergunta>` — consulta múltiplos modelos em paralelo e sintetiza\n- `/auto on|off` — modelo/provedor automático por complexidade, limites e custo (`/auto` mostra o estado)\n- `/<slug-da-skill>` — executa uma skill');
     case '/new':
       resetSessions(c); save();
       return out('Nova conversa iniciada com **' + botLabel(botOf(c)) + '**. Provedor: ' + PROVIDERS[providerOf(c)] + '.');
@@ -3575,6 +3703,7 @@ async function handleWebCommandRaw(chatId, body) {
       r.child.kill('SIGTERM');
       return out('Interrompido após ' + fmtDur(Date.now() - r.started) + '.');
     }
+    case '/auto': return out(autoCommand(c, arg).replace(/^Roteamento automático/, '**Roteamento automático**'));
     case '/status': {
       const r = running.get(chatId);
       const t = c.totals;
@@ -4052,7 +4181,16 @@ async function runTurn(chatId, botId, prompt, onActivity, onEvent, onRetry, extr
   const c = chat(chatId);
   const id = botId || botOf(c).id;
   const own = id === botOf(c).id;
-  const prov = runConfig(c, own ? undefined : id).provider;
+  let prov = runConfig(c, own ? undefined : id).provider;
+  // Auto-provider (liga/desliga em settings.routing.autoProvider; /auto no chat). Escolhido ANTES do planHandoff para
+  // que a sessão retomada seja do provedor certo (troca de provedor recebe o resumo do transcript).
+  if (autoProviderOn() && !c.providerLock && !(extra && extra.providerOverride) && !String(prompt || '').startsWith('[Conversa em grupo:')) {
+    const tier = (extra && TIERS.includes(extra.tier)) ? extra.tier : classifyTier((extra && extra.tierText) || (extra && extra.displayPrompt) || prompt);
+    const pick = pickProvider(tier, prov, c.lastProvider);
+    if (pick.provider !== prov) audit({ action: 'auto-provider', chatId, tier, from: prov, to: pick.provider, reason: pick.reason });
+    prov = pick.provider;
+    extra = { ...(extra || {}), providerOverride: prov, ...(autoTierOn() || (extra && extra.tier) ? { tier } : {}), autoProviderReason: pick.reason };
+  }
   const store = own ? c : ((c.botSessions = c.botSessions || {})[id] = c.botSessions[id] || {});
   // Sessions of openai_compat used to share "session" with Claude: move them to their own key.
   if (typeof store.session === 'string' && store.session.startsWith('compat-')) { store.compatSession = store.compatSession || store.session; delete store.session; }
@@ -4144,6 +4282,7 @@ const delegLog = new Map(); // caller chatId -> asks made during the current run
 const liveStatuses = new Map(); // chatId -> WhatsApp live status of the run going on
 function isDeleg(id) { return String(id).startsWith('deleg:'); }
 const askView = (a) => ({ id: a.id, status: a.status, bot: a.to, botName: bots[a.to] ? botLabel(bots[a.to]) : a.to, byBot: a.byBot,
+  ...(a.tier ? { tier: a.tier } : {}), ...(a.review ? { review: a.review } : {}),
   question: a.question.slice(0, 1500), ...(a.status !== 'running' ? { answer: a.answer || '', error: a.error || '' } : {}), ms: a.ms || Date.now() - a.started });
 function emitAsk(a) {
   if (isWeb(a.from)) webEmit(a.from, { type: 'delegation', ask: { ...askView(a), answer: (a.answer || '').slice(0, 6000) } });
@@ -4172,7 +4311,12 @@ function startAsk(targetId, body) {
   if (target.id === DEFAULT_BOT) delete dc.bot; else dc.bot = target.id;
   Object.assign(dc, { depth, from, title: botLabel(target) + ' ← ' + chatView(from).title });
   const caller = bots[callerBot] || {};
+  // Tier da delegação: explícito no corpo (o coordenador decide) ou pela heurística. Com tier ativo o especialista
+  // NÃO herda o modelo/esforço de quem pediu (antes um Opus coordenador fazia todo especialista rodar em Opus).
+  const tier = TIERS.includes(body.tier) ? body.tier : (autoTierOn() ? classifyTier(question) : '');
+  const inheritKeys = tier ? ['provider'] : ['provider', 'model', 'effort', 'agyModel', 'agyEffort', 'dsModel'];
   for (const k of ['provider', 'model', 'effort', 'agyModel', 'agyEffort', 'dsModel']) {
+    if (!inheritKeys.includes(k)) { if (!target[k]) delete dc[k]; continue; }
     if (!target[k]) {
       const inherited = fc[k] || caller[k];
       if (inherited) dc[k] = inherited; else delete dc[k];
@@ -4181,8 +4325,11 @@ function startAsk(targetId, body) {
     }
   }
   dc.created = dc.created || new Date().toISOString();
+  // Sessão nova a cada pedido (com o resumo compacto do transcript), a menos que "continue": true. Retomar a mesma
+  // sessão para sempre fazia o contexto do especialista crescer sem limite (centenas de milhares de tokens por turno).
+  if (body.continue !== true && !(settings.routing && settings.routing.delegContinue)) resetSessions(dc, true);
   save();
-  const a = { id: crypto.randomBytes(4).toString('hex'), from, to: target.id, byBot: callerBot, question, status: 'running', started: Date.now() };
+  const a = { id: crypto.randomBytes(4).toString('hex'), from, to: target.id, byBot: callerBot, question, status: 'running', started: Date.now(), ...(tier ? { tier } : {}) };
   asks.set(a.id, a);
   if (asks.size > 300) asks.delete(asks.keys().next().value);
   audit({ action: 'bot-ask', from, by: callerBot, to: target.id, id: a.id, preview: question.slice(0, 80) });
@@ -4238,11 +4385,14 @@ function startAsk(targetId, body) {
     const prompt = '[Pedido do bot ' + (bots[callerBot] ? botLabel(bots[callerBot]) : callerBot) + ' (delegação). Sua resposta final volta para ele, não para o usuário: responda de forma completa e objetiva.]\n\n' + question;
     let r = { error: 'erro interno' };
     try {
+      const traceExtra = delegTraceId ? { traceId: delegTraceId, parentSpanId: delegSpan ? delegSpan.id : null } : {};
       r = await runTurn(dId, null, prompt, null, null, null, {
         noSteer: true,
         displayPrompt: question,
-        ...(delegTraceId ? { traceId: delegTraceId, parentSpanId: delegSpan ? delegSpan.id : null } : {}),
+        ...(tier ? { tier, tierText: question } : {}),
+        ...traceExtra,
       });
+      r = await reviewDelegation(a, dId, target, question, r, body, traceExtra);
     } catch (e) {
       r = { error: (e && e.message) || 'erro na delegação' };
     }
@@ -4268,6 +4418,49 @@ function startAsk(targetId, body) {
     resolve(a);
   }));
   return a;
+}
+// Revisão por um modelo melhor: o especialista executa no tier barato e um tier acima confere (somente leitura).
+// "review": true força, false desliga; padrão ("auto") revisa quando o executor rodou no tier standard.
+// Se reprovar, o executor refaz uma vez, já no tier acima, com as observações do revisor.
+async function reviewDelegation(a, dId, target, question, r, body, traceExtra) {
+  const mode = body.review !== undefined ? body.review : ((settings.routing && settings.routing.delegReview) || 'auto');
+  const workTier = a.tier || '';
+  const want = mode === true || mode === 'always' || (mode === 'auto' && workTier === 'standard');
+  if (!want || !workTier || workTier === 'heavy' && mode !== true && mode !== 'always') return r;
+  if (!r || r.error || r.stopped || !String(r.text || '').trim()) return r;
+  const revTier = tierUp(workTier);
+  const rId = 'deleg:review-' + dId.slice(6);
+  const rc = chat(rId);
+  if (target.id === DEFAULT_BOT) delete rc.bot; else rc.bot = target.id;
+  const dc = chats[dId] || {};
+  Object.assign(rc, { depth: MAX_DEPTH, from: dId, title: 'Revisão ' + botLabel(target) });
+  if (dc.provider) rc.provider = dc.provider; else delete rc.provider;
+  resetSessions(rc);
+  const revPrompt = '[Revisão de qualidade. Um modelo mais simples executou o pedido abaixo. Confira se a entrega está correta, completa e segura. ' +
+    'Use só ferramentas de leitura (ler arquivos, git diff/log, curl GET), no máximo 5 checagens rápidas. Não refaça o trabalho. ' +
+    'Responda na PRIMEIRA linha exatamente APROVADO ou REPROVADO; depois, em até 8 linhas, os problemas concretos e como corrigir.]\n\n' +
+    'PEDIDO:\n' + question.slice(0, 6000) + '\n\nRESPOSTA DO EXECUTOR:\n' + String(r.text).slice(0, 8000);
+  let rv;
+  try {
+    rv = await runAgent(rId, revPrompt, { bot: rc.bot, readOnly: true, noSteer: true, noFallback: true, skipSemantic: true, tier: revTier, displayPrompt: 'Revisão: ' + question.slice(0, 200), ...traceExtra });
+  } catch (e) { rv = { error: (e && e.message) || 'erro na revisão' }; }
+  const addCost = (x, y) => { if (y && y.usage && Number(y.usage.cost)) { x.usage = { ...(x.usage || {}), cost: (Number(x.usage && x.usage.cost) || 0) + Number(y.usage.cost) }; } };
+  addCost(r, rv);
+  if (!rv || rv.error || !rv.text) { a.review = { tier: revTier, verdict: 'erro', notes: String((rv && rv.error) || '').slice(0, 300) }; return r; }
+  const txt = String(rv.text).trim();
+  const approved = !/^\W*REPROVAD/i.test(txt);
+  a.review = { tier: revTier, verdict: approved ? 'aprovado' : 'reprovado', notes: txt.replace(/^\W*(APROVADO|REPROVADO)\W*/i, '').slice(0, 1200) };
+  audit({ action: 'deleg-review', id: a.id, to: target.id, workTier, revTier, verdict: a.review.verdict });
+  if (approved) return r;
+  const fixPrompt = '[Revisão de qualidade: sua entrega foi REPROVADA por um revisor. Corrija os pontos abaixo e entregue a resposta final completa (ela substitui a anterior).]\n\n' + a.review.notes;
+  let r2;
+  try {
+    r2 = await runTurn(dId, null, fixPrompt, null, null, null, { noSteer: true, displayPrompt: 'Correção após revisão', tier: revTier, tierText: question, ...traceExtra });
+  } catch (e) { r2 = { error: (e && e.message) || 'erro na correção' }; }
+  if (!r2 || r2.error || r2.stopped) { a.review.fix = 'falhou'; r.text = String(r.text) + '\n\n[Revisor apontou problemas não corrigidos]\n' + a.review.notes; return r; }
+  a.review.fix = 'corrigido no tier ' + revTier;
+  addCost(r2, r);
+  return r2;
 }
 async function waitAsk(a, secs) {
   const ms = Math.min(Math.max(Number(secs) || 0, 0), 110) * 1000;
@@ -5263,7 +5456,7 @@ function deleteSkill(slug, via = 'panel') {
   return { deleted: slug };
 }
 // Expand "/slug ..." into full skill instructions when the command is not a built-in bridge command.
-const BUILTIN_CMDS = new Set(['/help', '/new', '/provider', '/model', '/effort', '/bot', '/stop', '/status', '/usage', '/log', '/send', '/schedules', '/pause', '/resume', '/cancel', '/session', '/sessions']);
+const BUILTIN_CMDS = new Set(['/auto', '/help', '/new', '/provider', '/model', '/effort', '/bot', '/stop', '/status', '/usage', '/log', '/send', '/schedules', '/pause', '/resume', '/cancel', '/session', '/sessions']);
 function expandSkillPrompt(text) {
   const s = String(text || '').trim();
   const m = /^\/([a-z0-9][a-z0-9_-]{0,40})(?:\s+([\s\S]*))?(?![\s\S])/i.exec(s);
@@ -10041,7 +10234,7 @@ function webSend(chatId, text, files = [], transcript = '') {
   // Support bridge slash commands directly in the web panel (/new, /status, /provider, /model, /effort, /bot, /stop, /council, /usage, /log, /schedules, /help)
   if (!files.length && text.startsWith('/')) {
     const firstCmd = text.trim().split(/\s+/)[0].toLowerCase();
-    if (['/help', '/new', '/provider', '/model', '/effort', '/bot', '/stop', '/status', '/usage', '/log', '/schedules', '/council', '/session', '/sessions'].includes(firstCmd)) {
+    if (['/auto', '/help', '/new', '/provider', '/model', '/effort', '/bot', '/stop', '/status', '/usage', '/log', '/schedules', '/council', '/session', '/sessions'].includes(firstCmd)) {
       handleWebCommand(chatId, text).catch((e) => log('web cmd error', e.message));
       return { injected: false, command: firstCmd };
     }
@@ -13602,6 +13795,10 @@ async function handleAdmin(req, res, u, raw) {
         if ('lightRouting' in body.routing) cur.lightRouting = Boolean(body.routing.lightRouting);
         if ('lightProvider' in body.routing && (!body.routing.lightProvider || PROVIDERS[body.routing.lightProvider])) cur.lightProvider = String(body.routing.lightProvider || '');
         if ('lightModel' in body.routing) cur.lightModel = String(body.routing.lightModel || '').trim().slice(0, 120);
+        for (const k of ['autoTier', 'autoProvider', 'delegContinue']) if (k in body.routing) cur[k] = Boolean(body.routing[k]);
+        if ('delegReview' in body.routing) cur.delegReview = body.routing.delegReview === true || body.routing.delegReview === 'always' ? 'always' : body.routing.delegReview === false || body.routing.delegReview === 'off' ? 'off' : 'auto';
+        for (const k of ['maxPressure', 'maxConcurrent']) if (k in body.routing && Number(body.routing[k]) > 0) cur[k] = Number(body.routing[k]);
+        for (const k of ['tierModels', 'tierProviders']) if (k in body.routing && body.routing[k] && typeof body.routing[k] === 'object') cur[k] = body.routing[k];
         if (Array.isArray(body.routing.fallbackOrder)) {
           const clean = body.routing.fallbackOrder.map(String).filter((p) => PROVIDERS[p]);
           if (clean.length) cur.fallbackOrder = [...new Set(clean)];
