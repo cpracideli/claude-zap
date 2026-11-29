@@ -832,9 +832,17 @@ function botPrompt(b, chatId) {
 
 // Human-readable label for a tool call, shown in the live status message.
 function describeTool(name) {
-  const labels = { Bash: 'executando comando', Read: 'lendo arquivo', Write: 'escrevendo arquivo', Edit: 'editando arquivo',
+  const labels = {
+    Bash: 'executando comando', Read: 'lendo arquivo', Write: 'escrevendo arquivo', Edit: 'editando arquivo',
     MultiEdit: 'editando arquivo', Glob: 'procurando arquivos', Grep: 'buscando no código', WebSearch: 'pesquisando na web',
-    WebFetch: 'abrindo página', TodoWrite: 'organizando tarefas', Task: 'delegando subtarefa' };
+    WebFetch: 'abrindo página', TodoWrite: 'organizando tarefas', Task: 'delegando subtarefa',
+    run_command: 'executando comando', read_file: 'lendo arquivo', view_file: 'lendo arquivo',
+    write_file: 'escrevendo arquivo', write_to_file: 'escrevendo arquivo',
+    edit_file: 'editando arquivo', replace_file_content: 'editando arquivo', multi_replace_file_content: 'editando arquivo',
+    find_by_name: 'procurando arquivos', list_dir: 'procurando arquivos', grep_search: 'buscando no código',
+    search_web: 'pesquisando na web', read_url_content: 'abrindo página',
+    invoke_subagent: 'delegando subtarefa', call_mcp_tool: 'usando ferramenta MCP', generate_image: 'gerando imagem',
+  };
   return labels[name] || ('usando ' + name);
 }
 
@@ -959,42 +967,309 @@ function estimateAgyCost(model, usage) {
   const raw = (inTok * (Number(rate.in) || 0) + outTok * (Number(rate.out) || 0) + cacheTok * (Number(rate.cacheRead) || 0)) / 1000000;
   return raw > 0 ? Math.round(raw * 1000000) / 1000000 : 0;
 }
-// Runs `agy -p` in print mode. It keeps its own conversations (--conversation <id>), so each chat stores
-// the agy conversation id separately from the Claude session. The bridge's instructions are sent in the
-// first prompt of a new agy conversation, because agy has no --append-system-prompt.
-function runAntigravity(chatId, prompt, opts) {
+const AGY_LIMIT_RE = /rate limit|quota|resource_exhausted|429|too many requests|capacity|overloaded|usage limit/i;
+
+// Parses NDJSON events emitted by `agy -p --output-format stream-json` (and tolerates legacy single-JSON output):
+// - {"event":"init","conversation_id":"...","init":{...}}
+// - {"event":"step_update","step_update":{"step_index":N,"state":"ACTIVE"|"DONE"|"ERROR","step_type":"agent_response"|"tool",...}}
+// - {"event":"result","result":{"conversation_id":"...","status":"SUCCESS"|"ERROR","response":"...","error":"...","usage":{...}}}
+// Translates them into the same Claude-style event contract expected by webEventsFrom() and onActivity().
+function createAgyStreamParser(opts, emitEvent, emitActivity) {
+  let sessionId = '';
+  let modelUsed = (opts && opts.model) || '';
+  let initEmitted = false;
+  let resultEv = null;
+  let lastError = '';
+  let accumulatedText = '';
+  let stepTextBuf = '';
+  let activeTextStep = null;
+  let autoToolSeq = 0;
+  let lastOpenToolKey = null;
+  const emittedTools = new Set();
+  const emittedToolResults = new Set();
+  const stepUsages = new Map();
+
+  const emitInitOnce = () => {
+    if (initEmitted) return;
+    initEmitted = true;
+    if (emitEvent) emitEvent({ type: 'system', subtype: 'init', model: modelUsed || (opts && opts.model) || '', mcp_servers: [] });
+  };
+
+  const emitTextChunk = (chunk) => {
+    if (!emitEvent || !chunk || !chunk.trim()) return;
+    emitEvent({ type: 'assistant', message: { content: [{ type: 'text', text: chunk }] } });
+  };
+
+  // Chat.jsx renders live.texts via live.texts.join('\n\n'), so flushing on paragraph boundaries ("\n\n")
+  // and at step completion streams live text cleanly without splitting words across paragraphs.
+  const flushTextBuf = (forceEnd) => {
+    while (stepTextBuf.indexOf('\n\n') !== -1) {
+      const idx = stepTextBuf.indexOf('\n\n');
+      const part = stepTextBuf.slice(0, idx);
+      stepTextBuf = stepTextBuf.slice(idx + 2);
+      if (part.trim()) emitTextChunk(part);
+    }
+    if (forceEnd && stepTextBuf) {
+      const tail = stepTextBuf.trimEnd();
+      stepTextBuf = '';
+      if (tail.trim()) emitTextChunk(tail);
+    }
+  };
+
+  const handleEvent = (ev) => {
+    if (!ev || typeof ev !== 'object') return;
+
+    if (ev.event === 'init') {
+      if (ev.conversation_id) sessionId = String(ev.conversation_id);
+      if (ev.init && ev.init.conversation_id) sessionId = String(ev.init.conversation_id);
+      if (ev.init && ev.init.model) modelUsed = String(ev.init.model);
+      else if (ev.model) modelUsed = String(ev.model);
+      emitInitOnce();
+      return;
+    }
+
+    if (ev.event === 'step_update' && ev.step_update && typeof ev.step_update === 'object') {
+      const su = ev.step_update;
+      if (su.conversation_id) sessionId = String(su.conversation_id);
+      if (su.model) modelUsed = String(su.model);
+      const hasIdx = su.step_index !== undefined && su.step_index !== null;
+      const stepIdx = hasIdx ? su.step_index : -1;
+      const st = String(su.state || '').toUpperCase();
+      if (su.usage && typeof su.usage === 'object') stepUsages.set(hasIdx ? stepIdx : ('u-' + stepUsages.size), su.usage);
+
+      if (su.step_type === 'agent_response') {
+        if (activeTextStep !== null && activeTextStep !== stepIdx) flushTextBuf(true);
+        activeTextStep = stepIdx;
+        if (typeof su.text_delta === 'string' && su.text_delta.length > 0) {
+          accumulatedText += su.text_delta;
+          stepTextBuf += su.text_delta;
+          flushTextBuf(false);
+        }
+        if (st === 'DONE' || st === 'ERROR' || st === 'CANCELLED' || st === 'CANCELED') {
+          flushTextBuf(true);
+        }
+        if (su.error) {
+          lastError = typeof su.error === 'string' ? su.error : (su.error.message || JSON.stringify(su.error));
+        }
+        return;
+      }
+
+      if (su.step_type === 'tool') {
+        flushTextBuf(true);
+        const isFinal = st === 'DONE' || st === 'ERROR' || st === 'CANCELLED' || st === 'CANCELED';
+        let toolKey;
+        if (hasIdx) {
+          toolKey = String(stepIdx);
+        } else if (isFinal && lastOpenToolKey !== null && !emittedToolResults.has(lastOpenToolKey)) {
+          toolKey = lastOpenToolKey;
+        } else {
+          toolKey = 'seq-' + (++autoToolSeq);
+        }
+        const toolId = 'agy-step-' + toolKey;
+        const info = (su.tool_info && typeof su.tool_info === 'object') ? su.tool_info : {};
+        const toolName = su.tool_name || info.name || 'tool';
+        const toolInput = info.parameters !== undefined ? info.parameters : (info.input !== undefined ? info.input : {});
+        if (!emittedTools.has(toolKey)) {
+          emittedTools.add(toolKey);
+          lastOpenToolKey = toolKey;
+          if (emitActivity) emitActivity(describeTool(toolName));
+          if (emitEvent) emitEvent({ type: 'assistant', message: { content: [{ type: 'tool_use', id: toolId, name: toolName, input: toolInput }] } });
+        }
+        if (isFinal && !emittedToolResults.has(toolKey)) {
+          emittedToolResults.add(toolKey);
+          if (lastOpenToolKey === toolKey) lastOpenToolKey = null;
+          const errObj = info.error;
+          const isErr = Boolean(errObj) || st !== 'DONE';
+          let outText = '';
+          if (errObj) {
+            outText = typeof errObj === 'string' ? errObj : (errObj.message || JSON.stringify(errObj));
+          } else if (info.output !== undefined && info.output !== null) {
+            outText = typeof info.output === 'string' ? info.output : JSON.stringify(info.output);
+          }
+          if (emitEvent) emitEvent({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: toolId, content: outText, is_error: isErr }] } });
+        }
+        return;
+      }
+
+      if (su.error) {
+        lastError = typeof su.error === 'string' ? su.error : (su.error.message || JSON.stringify(su.error));
+      }
+      return;
+    }
+
+    if (ev.event === 'error') {
+      const e = ev.error || ev.message || ev;
+      lastError = typeof e === 'string' ? e : (e.message || JSON.stringify(e));
+      return;
+    }
+
+    if (ev.event === 'result' && ev.result && typeof ev.result === 'object') {
+      flushTextBuf(true);
+      resultEv = ev.result;
+      if (resultEv.conversation_id) sessionId = String(resultEv.conversation_id);
+      if (resultEv.model) modelUsed = String(resultEv.model);
+      return;
+    }
+
+    // Legacy single-JSON output fallback (--output-format json or older mocks)
+    if (!ev.event && (ev.status !== undefined || ev.response !== undefined || ev.conversation_id !== undefined)) {
+      resultEv = ev;
+      if (ev.conversation_id) sessionId = String(ev.conversation_id);
+      if (ev.model) modelUsed = String(ev.model);
+    }
+  };
+
+  const handleLine = (line) => {
+    if (!line) return;
+    let ev;
+    try { ev = JSON.parse(line); } catch { return; }
+    handleEvent(ev);
+  };
+
+  const sumStepUsage = () => {
+    const agg = { input_tokens: 0, output_tokens: 0, thinking_tokens: 0, cache_read_tokens: 0, cache_creation_input_tokens: 0 };
+    for (const u of stepUsages.values()) {
+      agg.input_tokens += Number(u.input_tokens) || 0;
+      agg.output_tokens += Number(u.output_tokens) || 0;
+      agg.thinking_tokens += Number(u.thinking_tokens) || 0;
+      agg.cache_read_tokens += Number(u.cache_read_tokens) || 0;
+      agg.cache_creation_input_tokens += Number(u.cache_creation_input_tokens) || 0;
+    }
+    return agg;
+  };
+
+  const finalize = (rawOut) => {
+    flushTextBuf(true);
+    if (!resultEv && rawOut) {
+      try {
+        const parsed = JSON.parse(rawOut);
+        if (parsed && typeof parsed === 'object') {
+          if (parsed.event === 'result' && parsed.result && typeof parsed.result === 'object') {
+            resultEv = parsed.result;
+          } else if (parsed.status !== undefined || parsed.response !== undefined || parsed.conversation_id !== undefined) {
+            resultEv = parsed;
+          }
+          if (resultEv && resultEv.conversation_id) sessionId = String(resultEv.conversation_id);
+          if (resultEv && resultEv.model) modelUsed = String(resultEv.model);
+        }
+      } catch {}
+    }
+    const stepU = sumStepUsage();
+    const ru = (resultEv && resultEv.usage && typeof resultEv.usage === 'object') ? resultEv.usage : null;
+    const hasRu = Boolean(ru && (
+      Number(ru.input_tokens) > 0 || Number(ru.output_tokens) > 0 || Number(ru.thinking_tokens) > 0 ||
+      Number(ru.cache_read_tokens) > 0 || Number(ru.cache_creation_input_tokens) > 0
+    ));
+    return {
+      resultEv,
+      sessionId,
+      modelUsed,
+      lastError,
+      accumulatedText,
+      usage: hasRu ? ru : stepU,
+      stepCount: stepUsages.size,
+    };
+  };
+
+  return { handleLine, finalize };
+}
+
+// Runs `agy -p --output-format stream-json` in print mode. It keeps its own conversations (--conversation <id>),
+// so each chat stores the agy conversation id separately from the Claude session. The bridge's instructions are
+// sent in the first prompt of a new agy conversation, because agy has no --append-system-prompt.
+function runAntigravity(chatId, prompt, opts, onActivity, onEvent) {
   return new Promise((resolve) => {
-    const args = ['-p', prompt, '--output-format', 'json'];
+    const args = ['-p', prompt, '--output-format', 'stream-json'];
     if (fs.existsSync(MEMORY_DIR)) args.push('--add-dir', MEMORY_DIR);
     if (PERMISSION_MODE === 'bypassPermissions') args.push('--dangerously-skip-permissions');
     if (opts.model) args.push('--model', opts.model);
     if (opts.effort) args.push('--effort', opts.effort);
     if (opts.resume) args.push('--conversation', opts.resume);
     const started = Date.now();
+    const isScript = AGY_BIN.endsWith('.mjs') || AGY_BIN.endsWith('.js');
     const childEnv = buildChildEnv({ WA_CHAT_ID: chatId, WA_BOT_ID: opts.botId || DEFAULT_BOT, WA_READONLY: opts.readOnly ? '1' : '0' }, Boolean(opts.sandboxed));
-    const child = spawn(AGY_BIN, args, { cwd: WORKDIR, env: childEnv, stdio: ['ignore', 'pipe', 'pipe'] });
-    running.set(chatId, { child, started: Date.now(), prompt: String(opts.displayPrompt || prompt || '').replace(/\s+/g, ' ').trim().slice(0, 80), bot: opts.botId || '' });
-    let out = '', err = '', timedOut = false;
-    child.stdout.on('data', (d) => { out += d; });
+    const child = spawn(isScript ? process.execPath : AGY_BIN, isScript ? [AGY_BIN, ...args] : args,
+      { cwd: WORKDIR, env: childEnv, stdio: ['ignore', 'pipe', 'pipe'] });
+    const entry = { child, started, prompt: String(opts.displayPrompt || prompt || '').replace(/\s+/g, ' ').trim().slice(0, 80), bot: opts.botId || '' };
+    running.set(chatId, entry);
+    let out = '', err = '', buf = '', timedOut = false;
+    const emitEvent = (ev) => { if (!onEvent) return; try { onEvent(ev); } catch (e) { log('onEvent failed', e.message); } };
+    const emitActivity = (label) => { if (!onActivity || !label) return; try { onActivity(label); } catch (e) { log('onActivity failed', e.message); } };
+    const parser = createAgyStreamParser(opts, emitEvent, emitActivity);
+    child.stdout.on('data', (d) => {
+      out += d;
+      buf += d;
+      let nl;
+      while ((nl = buf.indexOf('\n')) !== -1) {
+        parser.handleLine(buf.slice(0, nl).trim());
+        buf = buf.slice(nl + 1);
+      }
+    });
     child.stderr.on('data', (d) => { err += d; });
     const timer = setTimeout(() => { timedOut = true; child.kill('SIGTERM'); }, TIMEOUT_MS);
-    const done = (r) => { clearTimeout(timer); running.delete(chatId); resolve(r); };
+    const done = (r) => { clearTimeout(timer); if (running.get(chatId) === entry) running.delete(chatId); resolve(r); };
     child.on('error', (e) => done({ error: e.message }));
     child.on('close', (code, signal) => {
-      if (signal && !timedOut) return done({ stopped: true });
-      if (timedOut) return done({ error: 'tempo limite de ' + TIMEOUT_MS / 60000 + ' min atingido', timedOut: true });
-      try {
-        const j = JSON.parse(out);
-        if (j.status && j.status !== 'SUCCESS') return done({ error: 'Antigravity: ' + j.status, sessionId: j.conversation_id });
-        const u = j.usage || {};
-        const modelUsed = j.model || opts.model || '';
-        const estCost = estimateAgyCost(modelUsed, u);
-        logUsage('antigravity', chatId, estCost, Math.round((j.duration_seconds || 0) * 1000), u, modelUsed);
-        done({ text: j.response || '', sessionId: j.conversation_id, provider: 'antigravity',
-          usage: { cost: estCost, estimated: true, ms: Math.round((j.duration_seconds || (Date.now() - started) / 1000) * 1000), turns: j.num_turns || 0 } });
-      } catch {
-        done({ error: 'agy saiu com código ' + code + ': ' + (err || out).slice(-500) });
+      if (buf.trim()) parser.handleLine(buf.trim());
+      const st = parser.finalize(out);
+      const j = st.resultEv;
+      const u = st.usage || {};
+      const modelUsed = st.modelUsed || opts.model || '';
+      const estCost = estimateAgyCost(modelUsed, u);
+      const hasUsage = (Number(u.input_tokens) || 0) + (Number(u.output_tokens) || 0) + (Number(u.thinking_tokens) || 0) + (Number(u.cache_read_tokens) || 0) + (Number(u.cache_creation_input_tokens) || 0) > 0;
+      const ms = (j && Number(j.duration_seconds) > 0) ? Math.round(j.duration_seconds * 1000) : (Date.now() - started);
+
+      // The real agy traps SIGTERM and exits with code 1 plus an ERROR result (no signal), so a /stop is
+      // detected by child.killed too; otherwise it would surface as an error and could trigger a failover.
+      if ((signal || child.killed) && !timedOut) {
+        if (hasUsage) logUsage('antigravity', chatId, estCost, ms, u, modelUsed);
+        return done({ stopped: true });
       }
+      if (timedOut) {
+        if (hasUsage) logUsage('antigravity', chatId, estCost, ms, u, modelUsed);
+        return done({ error: 'tempo limite de ' + TIMEOUT_MS / 60000 + ' min atingido', timedOut: true });
+      }
+
+      if (j && j.status && j.status !== 'SUCCESS') {
+        const rawErr = j.error || st.lastError || err.trim().slice(-400) || j.status;
+        const isRateLimit = AGY_LIMIT_RE.test(String(rawErr) + ' ' + String(j.status || '') + ' ' + err);
+        if (hasUsage) logUsage('antigravity', chatId, estCost, ms, u, modelUsed);
+        return done({
+          error: (isRateLimit ? 'Antigravity (limite/cota): ' : 'Antigravity: ') + String(rawErr).slice(0, 500),
+          sessionId: j.conversation_id || st.sessionId || undefined,
+          ...(isRateLimit ? { rateLimited: true } : {}),
+        });
+      }
+
+      if (j) {
+        const finalText = (typeof j.response === 'string' && j.response.length > 0) ? j.response : st.accumulatedText;
+        logUsage('antigravity', chatId, estCost, ms, u, modelUsed);
+        return done({
+          text: finalText,
+          sessionId: j.conversation_id || st.sessionId || undefined,
+          provider: 'antigravity',
+          usage: { cost: estCost, estimated: true, ms, turns: Number(j.num_turns) || st.stepCount || 0 },
+        });
+      }
+
+      if (code === 0 && st.accumulatedText.trim()) {
+        logUsage('antigravity', chatId, estCost, ms, u, modelUsed);
+        return done({
+          text: st.accumulatedText,
+          sessionId: st.sessionId || undefined,
+          provider: 'antigravity',
+          usage: { cost: estCost, estimated: true, ms, turns: st.stepCount || 1 },
+        });
+      }
+
+      const rawErr = st.lastError || (err || out).trim().slice(-500);
+      const isRateLimit = AGY_LIMIT_RE.test(rawErr);
+      if (hasUsage) logUsage('antigravity', chatId, estCost, ms, u, modelUsed);
+      done({
+        error: isRateLimit ? ('Antigravity (limite/cota): ' + rawErr.slice(0, 500)) : ('agy saiu com código ' + code + ': ' + rawErr),
+        ...(st.sessionId ? { sessionId: st.sessionId } : {}),
+        ...(isRateLimit ? { rateLimited: true } : {}),
+      });
     });
   });
 }
@@ -1615,7 +1890,7 @@ async function invokeProviderOnce(provider, chatId, actualPrompt, cfg, opts, onA
     const text = first ? antigravityPrompt(chatId, effectiveBot, 'antigravity') + '\n\n---\n\n' + actualPrompt : actualPrompt;
     const agyCfg = opts.modelOverride ? { agyModel: opts.modelOverride, agyEffort: '' } : cfg.agy;
     const pick = resolveAgyRun(agyCfg);
-    return runAntigravity(chatId, text, { model: pick.model, effort: pick.effort, resume: opts.resume, botId: effectiveBot.id, sandboxed: isSandboxed, readOnly: opts.readOnly, displayPrompt });
+    return runAntigravity(chatId, text, { model: pick.model, effort: pick.effort, resume: opts.resume, botId: effectiveBot.id, sandboxed: isSandboxed, readOnly: opts.readOnly, displayPrompt }, onActivity, onEvent);
   }
   if (provider === 'opencode') {
     const text = !opts.resume ? antigravityPrompt(chatId, effectiveBot, 'opencode') + '\n\n---\n\n' + actualPrompt : actualPrompt;
