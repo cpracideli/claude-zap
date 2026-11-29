@@ -1381,7 +1381,7 @@ let openCodeLastLimit = null;
 let openCodeLastOkAt = 0;
 const OPENCODE_LIMIT_RE = /free usage limit|rate limit|429|quota|freeusagelimit/i;
 
-function runOpenCode(chatId, prompt, opts) {
+function runOpenCode(chatId, prompt, opts, onActivity, onEvent) {
   return new Promise((resolve) => {
     const args = ['run', '--format', 'json', '--dir', WORKDIR];
     if (opts.model) args.push('-m', opts.model);
@@ -1392,39 +1392,87 @@ function runOpenCode(chatId, prompt, opts) {
     const childEnv = buildChildEnv({ WA_CHAT_ID: chatId, WA_BOT_ID: opts.botId || DEFAULT_BOT, WA_READONLY: opts.readOnly ? '1' : '0' }, Boolean(opts.sandboxed));
     const child = spawn(OPENCODE_BIN, args, { cwd: WORKDIR, env: childEnv, stdio: ['ignore', 'pipe', 'pipe'] });
     running.set(chatId, { child, started: Date.now(), prompt: String(opts.displayPrompt || prompt || '').replace(/\s+/g, ' ').trim().slice(0, 80), bot: opts.botId || '' });
-    let out = '', err = '', timedOut = false;
-    child.stdout.on('data', (d) => { out += d; });
+    let out = '', err = '', buf = '', timedOut = false;
+    const texts = [];
+    let sessionId = '', errMsg = '', steps = 0, cost = 0;
+    const u = { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_creation_input_tokens: 0 };
+    let ocToolSeq = 0;
+    const ocOpenTools = new Map();
+    const flushOcOpenTools = () => {
+      if (!onEvent || !ocOpenTools.size) { ocOpenTools.clear(); return; }
+      for (const tid of ocOpenTools.keys()) {
+        try { onEvent({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: tid, content: '', is_error: false }] } }); } catch {}
+      }
+      ocOpenTools.clear();
+    };
+    const handleLine = (line) => {
+      if (!line) return;
+      let ev;
+      try { ev = JSON.parse(line); } catch { return; }
+      if (ev.sessionID) sessionId = ev.sessionID;
+      const p = ev.part || {};
+      if (ev.type === 'text' && typeof p.text === 'string' && p.text.trim()) {
+        texts.push(p.text);
+        if (onEvent) {
+          try { onEvent({ type: 'assistant', message: { content: [{ type: 'text', text: p.text }] } }); } catch {}
+        }
+      }
+      if (ev.type === 'tool_use' || (ev.part && ev.part.type === 'tool')) {
+        const tid = String(p.callID || p.id || ev.callID || ev.id || ('oc-tool-' + (++ocToolSeq)));
+        const tname = String(p.tool || p.name || ev.tool || ev.name || 'tool');
+        const st = (p.state && typeof p.state === 'object') ? p.state : {};
+        const tinput = st.input !== undefined ? st.input : (p.input !== undefined ? p.input : (ev.input || {}));
+        const status = String(st.status || p.status || ev.status || '');
+        if (!ocOpenTools.has(tid)) {
+          ocOpenTools.set(tid, tname);
+          if (onActivity) { try { onActivity(describeTool(tname)); } catch {} }
+          if (onEvent) {
+            try { onEvent({ type: 'assistant', message: { content: [{ type: 'tool_use', id: tid, name: tname, input: tinput }] } }); } catch {}
+          }
+        }
+        const hasResult = status === 'completed' || status === 'done' || status === 'error'
+          || st.output !== undefined || st.error !== undefined || p.output !== undefined || ev.output !== undefined;
+        if (hasResult) {
+          ocOpenTools.delete(tid);
+          const rawOut = st.output !== undefined ? st.output : (st.error !== undefined ? st.error : (p.output !== undefined ? p.output : (ev.output !== undefined ? ev.output : '')));
+          const outText = typeof rawOut === 'string' ? rawOut : JSON.stringify(rawOut);
+          const isErr = status === 'error' || Boolean(st.error || p.isError || ev.isError);
+          if (onEvent) {
+            try { onEvent({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: tid, content: outText, is_error: isErr }] } }); } catch {}
+          }
+        }
+      }
+      if (ev.type === 'step_finish') {
+        steps++;
+        cost += Number(p.cost) || 0;
+        const t = p.tokens || {};
+        u.input_tokens += Number(t.input) || 0;
+        u.output_tokens += (Number(t.output) || 0) + (Number(t.reasoning) || 0);
+        u.cache_read_tokens += Number(t.cache && t.cache.read) || 0;
+        u.cache_creation_input_tokens += Number(t.cache && t.cache.write) || 0;
+      }
+      if (ev.type === 'error') {
+        errMsg = (ev.error && (ev.error.data?.message || ev.error.message || ev.error.name)) || JSON.stringify(ev).slice(0, 300);
+        if (OPENCODE_LIMIT_RE.test(errMsg + ' ' + ((ev.error && ev.error.name) || ''))) {
+          openCodeLastLimit = { at: new Date().toISOString(), model: opts.model || '', message: errMsg };
+        }
+      }
+    };
+    child.stdout.on('data', (d) => {
+      out += d; buf += d;
+      let nl;
+      while ((nl = buf.indexOf('\n')) !== -1) {
+        handleLine(buf.slice(0, nl).trim());
+        buf = buf.slice(nl + 1);
+      }
+    });
     child.stderr.on('data', (d) => { err += d; });
     const timer = setTimeout(() => { timedOut = true; child.kill('SIGTERM'); }, TIMEOUT_MS);
     const done = (r) => { clearTimeout(timer); running.delete(chatId); resolve(r); };
     child.on('error', (e) => done({ error: e.message }));
     child.on('close', (code, signal) => {
-      const texts = [];
-      let sessionId = '', errMsg = '', steps = 0, cost = 0;
-      const u = { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_creation_input_tokens: 0 };
-      for (const line of out.split('\n')) {
-        if (!line.trim()) continue;
-        let ev;
-        try { ev = JSON.parse(line); } catch { continue; }
-        if (ev.sessionID) sessionId = ev.sessionID;
-        const p = ev.part || {};
-        if (ev.type === 'text' && typeof p.text === 'string' && p.text.trim()) texts.push(p.text);
-        if (ev.type === 'step_finish') {
-          steps++;
-          cost += Number(p.cost) || 0;
-          const t = p.tokens || {};
-          u.input_tokens += Number(t.input) || 0;
-          u.output_tokens += (Number(t.output) || 0) + (Number(t.reasoning) || 0);
-          u.cache_read_tokens += Number(t.cache && t.cache.read) || 0;
-          u.cache_creation_input_tokens += Number(t.cache && t.cache.write) || 0;
-        }
-        if (ev.type === 'error') {
-          errMsg = (ev.error && (ev.error.data?.message || ev.error.message || ev.error.name)) || JSON.stringify(ev).slice(0, 300);
-          if (OPENCODE_LIMIT_RE.test(errMsg + ' ' + ((ev.error && ev.error.name) || ''))) {
-            openCodeLastLimit = { at: new Date().toISOString(), model: opts.model || '', message: errMsg };
-          }
-        }
-      }
+      if (buf.trim()) handleLine(buf.trim());
+      flushOcOpenTools();
       if (!errMsg && err && OPENCODE_LIMIT_RE.test(err)) {
         openCodeLastLimit = { at: new Date().toISOString(), model: opts.model || '', message: err.trim().slice(-300) };
       }
@@ -1519,22 +1567,67 @@ async function runCopilot(chatId, prompt, opts, onActivity, onEvent) {
         if ((!modelUsed || modelUsed === 'auto') && keys.length) modelUsed = keys[0];
       }
     };
+    let cpToolSeq = 0;
+    const cpOpenTools = new Map();
+    const flushCpOpenTools = () => {
+      if (!onEvent || !cpOpenTools.size) { cpOpenTools.clear(); return; }
+      for (const tid of cpOpenTools.keys()) {
+        try { onEvent({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: tid, content: '', is_error: false }] } }); } catch {}
+      }
+      cpOpenTools.clear();
+    };
     const handleLine = (line) => {
       if (!line) return;
       let ev;
       try { ev = JSON.parse(line); } catch { return; }
       if (ev.type === 'session.start' && ev.data && ev.data.sessionId) sessionId = ev.data.sessionId;
-      if (ev.type === 'session.model_change' && ev.data && ev.data.newModel) modelUsed = ev.data.newModel;
+      if (ev.type === 'session.model_change' && ev.data && ev.data.newModel) {
+        modelUsed = ev.data.newModel;
+        if (onEvent) { try { onEvent({ type: 'system', subtype: 'init', model: modelUsed }); } catch {} }
+      }
       if (ev.type === 'assistant.message' && ev.data) {
         turns++;
-        if (ev.data.model) modelUsed = ev.data.model;
-        if (Array.isArray(ev.data.toolRequests) && onActivity) {
-          for (const tr of ev.data.toolRequests) onActivity(describeTool(tr.name || 'tool'));
+        if (ev.data.model) {
+          modelUsed = ev.data.model;
+          if (onEvent) { try { onEvent({ type: 'system', subtype: 'init', model: modelUsed }); } catch {} }
+        }
+        if (Array.isArray(ev.data.toolRequests)) {
+          for (const tr of ev.data.toolRequests) {
+            const tname = tr.name || 'tool';
+            if (onActivity) onActivity(describeTool(tname));
+            const tid = String(tr.toolCallId || tr.id || ('cp-tool-' + (++cpToolSeq)));
+            cpOpenTools.set(tid, tname);
+            if (onEvent) {
+              try {
+                onEvent({
+                  type: 'assistant',
+                  message: { content: [{ type: 'tool_use', id: tid, name: tname, input: tr.arguments !== undefined ? tr.arguments : (tr.input || {}) }] },
+                });
+              } catch {}
+            }
+          }
         }
         if (typeof ev.data.content === 'string' && ev.data.content.trim()) {
           texts.push(ev.data.content);
           if (onEvent) {
             try { onEvent({ type: 'assistant', message: { content: [{ type: 'text', text: ev.data.content }] } }); } catch {}
+          }
+        }
+      }
+      if ((ev.type === 'tool.execution_complete' || ev.type === 'tool.result') && ev.data) {
+        const tid = String(ev.data.toolCallId || ev.data.id || '');
+        const rawOut = ev.data.result !== undefined ? ev.data.result : (ev.data.output !== undefined ? ev.data.output : (ev.data.error || ''));
+        const outText = typeof rawOut === 'string' ? rawOut : (rawOut && typeof rawOut.content === 'string' ? rawOut.content : JSON.stringify(rawOut));
+        const isErr = Boolean(ev.data.error || ev.data.success === false || ev.data.isError);
+        if (tid) {
+          cpOpenTools.delete(tid);
+          if (onEvent) {
+            try {
+              onEvent({
+                type: 'user',
+                message: { content: [{ type: 'tool_result', tool_use_id: tid, content: outText, is_error: isErr }] },
+              });
+            } catch {}
           }
         }
       }
@@ -1558,12 +1651,14 @@ async function runCopilot(chatId, prompt, opts, onActivity, onEvent) {
         if (ev.data.accountingSnapshot || ev.data.modelMetrics) applySnapshot(ev.data.accountingSnapshot, ev.data.modelMetrics);
       }
       if (ev.type === 'session.shutdown' && ev.data) {
+        flushCpOpenTools();
         if (ev.data.totalNanoAiu != null) nanoAiu = Number(ev.data.totalNanoAiu) || nanoAiu;
         if (ev.data.totalPremiumRequests != null) premiumRequests = Number(ev.data.totalPremiumRequests) || premiumRequests;
         if (ev.data.totalApiDurationMs) durationMs = Number(ev.data.totalApiDurationMs) || durationMs;
         if (ev.data.accountingSnapshot || ev.data.modelMetrics) applySnapshot(ev.data.accountingSnapshot, ev.data.modelMetrics);
       }
       if (ev.type === 'result') {
+        flushCpOpenTools();
         if (ev.sessionId) sessionId = ev.sessionId;
         if (typeof ev.exitCode === 'number') exitCode = ev.exitCode;
         if (ev.usage) {
@@ -1587,6 +1682,7 @@ async function runCopilot(chatId, prompt, opts, onActivity, onEvent) {
     child.on('error', (e) => done({ error: e.message }));
     child.on('close', (code, signal) => {
       if (buf.trim()) handleLine(buf.trim());
+      flushCpOpenTools();
       if (!hasSnapshotTokens && stepCalls > 0) {
         u.input_tokens = stepUncachedIn;
         u.cache_creation_input_tokens = stepCacheWrite;
@@ -1848,7 +1944,7 @@ const COMPAT_TOOLS = [
   { type: 'function', function: { name: 'write_file', description: 'Write a text file in the workspace', parameters: { type: 'object', properties: { file_path: { type: 'string' }, content: { type: 'string' } }, required: ['file_path', 'content'] } } },
   { type: 'function', function: { name: 'http_fetch', description: 'Fetch a URL (GET) and return untrusted content', parameters: { type: 'object', properties: { url: { type: 'string' } }, required: ['url'] } } },
 ];
-async function runOpenAiCompat(chatId, prompt, opts, onActivity) {
+async function runOpenAiCompat(chatId, prompt, opts, onActivity, onEvent) {
   const cfg = compatConfig();
   if (!cfg.baseUrl) return { error: 'Provedor API Direta (BYOM) não configurado (defina baseUrl em Providers).' };
   const model = opts.model || cfg.defaultModel;
@@ -1864,6 +1960,9 @@ async function runOpenAiCompat(chatId, prompt, opts, onActivity) {
   running.set(chatId, entry);
   let totalIn = 0, totalOut = 0, turns = 0, finalText = '', lastErr = '';
   try {
+    if (onEvent && model) {
+      try { onEvent({ type: 'system', subtype: 'init', model }); } catch {}
+    }
     for (let step = 0; step < 10; step++) {
       turns++;
       const headers = { 'Content-Type': 'application/json' };
@@ -1883,8 +1982,12 @@ async function runOpenAiCompat(chatId, prompt, opts, onActivity) {
       for (const tc of calls) {
         const fn = tc.function && tc.function.name;
         let args = {}; try { args = JSON.parse((tc.function && tc.function.arguments) || '{}'); } catch {}
-        if (onActivity) onActivity(describeTool(fn === 'run_bash' ? 'Bash' : fn === 'read_file' ? 'Read' : fn === 'write_file' ? 'Write' : 'WebFetch'));
         const mappedTool = fn === 'run_bash' ? 'Bash' : fn === 'read_file' ? 'Read' : fn === 'write_file' ? 'Write' : 'WebFetch';
+        if (onActivity) onActivity(describeTool(mappedTool));
+        const tid = tc.id || ('compat-' + step + '-' + fn);
+        if (onEvent) {
+          try { onEvent({ type: 'assistant', message: { content: [{ type: 'tool_use', id: tid, name: mappedTool, input: args }] } }); } catch {}
+        }
         const pol = await evaluatePolicy({ chatId, botId: opts.bot ? opts.bot.id : DEFAULT_BOT, readOnly: Boolean(opts.readOnly), toolName: mappedTool, toolInput: args });
         let out = '';
         if (pol.decision === 'deny') {
@@ -1914,6 +2017,10 @@ async function runOpenAiCompat(chatId, prompt, opts, onActivity) {
             const fr = await fetch(String(args.url || ''), { signal: AbortSignal.timeout(15000) });
             out = wrapUntrusted('web:' + String(args.url || '').slice(0, 60), (await fr.text()).slice(0, 12000));
           } catch (e) { out = 'ERROR: ' + e.message; }
+        }
+        if (onEvent) {
+          const isErr = pol.decision === 'deny' || String(out || '').startsWith('ERROR:');
+          try { onEvent({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: tid, content: out, is_error: isErr }] } }); } catch {}
         }
         messages.push({ role: 'tool', tool_call_id: tc.id, content: out });
       }
@@ -1955,6 +2062,503 @@ async function semanticMemoryContext(prompt) {
   } catch { return { text: '', hits: [] }; }
 }
 
+// ---------- Execution Traces Bus (DAG / Waterfall / SSE / Persistence) ----------
+const TRACES_FILE = path.join(DATA_DIR, 'traces.json');
+const MAX_TRACES = Math.max(2, Number(env.BRIDGE_MAX_TRACES || 100));
+const MAX_SPANS_PER_TRACE = Math.max(5, Number(env.BRIDGE_MAX_SPANS_PER_TRACE || 200));
+const TRACE_MAX_FILES = 20;
+const TRACE_WRITE_TOOL_RE = /write|edit|patch|replace|create|delete|multi_edit/i;
+const TRACE_SINGLE_FILE_KEYS = [
+  'Path', 'path', 'file_path', 'filePath', 'TargetFile', 'target_file',
+  'AbsolutePath', 'absolute_path', 'NotebookPath', 'notebook_path',
+  'DirectoryPath', 'SearchPath', 'SearchDirectory', 'filename', 'file',
+];
+const TRACE_ARRAY_FILE_KEYS = ['paths', 'Paths', 'files', 'Files', 'file_paths', 'AbsolutePaths'];
+
+const activeTraceCtx = new Map(); // chatId -> { traceId, spanId }
+const traceListeners = new Set(); // SSE write(ev) callbacks
+const traceIndex = new Map();     // traceId -> trace object
+let traces = [];
+let tracesSaveTimer = null;
+
+function traceClip(s, n) {
+  const str = typeof s === 'string' ? s : JSON.stringify(s);
+  return str && str.length > n ? str.slice(0, n) + '…' : (str || '');
+}
+function safeTraceText(val, maxLen) {
+  if (val === undefined || val === null) return '';
+  const str = typeof val === 'string' ? val : JSON.stringify(val);
+  let redacted = str;
+  try { redacted = redactSecretsText(str); } catch {}
+  return traceClip(redacted, maxLen);
+}
+function toolFileOp(toolName) {
+  return TRACE_WRITE_TOOL_RE.test(String(toolName || '')) ? 'write' : 'read';
+}
+function normalizeTraceFilePath(raw) {
+  if (typeof raw !== 'string') return '';
+  const s = raw.trim();
+  if (!s || s.length > 400 || s.includes('\n') || s.includes('\r')) return '';
+  if (/^https?:\/\//i.test(s) || /^(data|mailto|javascript):/i.test(s)) return '';
+  const clean = s.startsWith('file://') ? s.slice(7) : s;
+  if (!clean) return '';
+  try {
+    return path.isAbsolute(clean) ? path.normalize(clean) : path.normalize(path.resolve(WORKDIR, clean));
+  } catch {
+    return clean;
+  }
+}
+function extractTraceFiles(toolInput) {
+  let obj = toolInput;
+  if (typeof obj === 'string') {
+    const trimmed = obj.trim();
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      try { obj = JSON.parse(trimmed); } catch { return []; }
+    } else {
+      return [];
+    }
+  }
+  if (!obj || typeof obj !== 'object') return [];
+  const out = [];
+  const seen = new Set();
+  const add = (candidate) => {
+    const norm = normalizeTraceFilePath(candidate);
+    if (!norm || seen.has(norm)) return;
+    seen.add(norm);
+    out.push(norm);
+  };
+  for (const k of TRACE_SINGLE_FILE_KEYS) {
+    if (typeof obj[k] === 'string') add(obj[k]);
+  }
+  for (const k of TRACE_ARRAY_FILE_KEYS) {
+    if (Array.isArray(obj[k])) {
+      for (const item of obj[k]) {
+        if (typeof item === 'string') add(item);
+        else if (item && typeof item === 'object') {
+          for (const sk of TRACE_SINGLE_FILE_KEYS) if (typeof item[sk] === 'string') add(item[sk]);
+        }
+      }
+    }
+  }
+  return out;
+}
+function traceSourceFor(chatId, explicitSource) {
+  if (explicitSource) return String(explicitSource);
+  const id = String(chatId || '');
+  if (isWeb(id)) return 'web';
+  if (isTelegram(id)) return 'telegram';
+  if (isSlack(id)) return 'slack';
+  if (isTaskChat(id)) return 'task';
+  if (isDeleg(id)) return 'deleg';
+  if (id.startsWith('council:')) return 'council';
+  if (id.startsWith('wf:')) return 'workflow';
+  if (id.startsWith('ticket:')) return 'ticket';
+  if (id.startsWith('call:')) return 'call';
+  if (id.startsWith('sched:')) return 'schedule';
+  return 'whatsapp';
+}
+function traceChatTitle(chatId) {
+  const c = chats[chatId];
+  if (c && c.title) return String(c.title);
+  try { return chatView(chatId).title; } catch { return String(chatId || ''); }
+}
+function traceBotInfo(botIdOrObj, chatId) {
+  const b = (botIdOrObj && typeof botIdOrObj === 'object' && botIdOrObj.id)
+    ? botIdOrObj
+    : (botIdOrObj && bots[botIdOrObj])
+      ? bots[botIdOrObj]
+      : (chatId && chats[chatId] ? botOf(chats[chatId]) : (bots[DEFAULT_BOT] || { id: DEFAULT_BOT, name: 'Agent' }));
+  return { id: b.id || DEFAULT_BOT, name: botLabel(b) };
+}
+function effectiveModelFor(provider, cfg, modelOverride) {
+  if (modelOverride) return String(modelOverride);
+  if (provider === 'antigravity') return (resolveAgyRun(cfg && cfg.agy).model) || '';
+  if (provider === 'opencode') return (cfg && cfg.oc && cfg.oc.ocModel) || settings.opencodeModel || OPENCODE_DEFAULT_MODEL;
+  if (provider === 'copilot') return (cfg && cfg.cp && cfg.cp.cpModel) || settings.copilotModel || COPILOT_DEFAULT_MODEL;
+  if (provider === 'deepseek') return (cfg && cfg.ds && cfg.ds.dsModel) || settings.deepseekModel || DEEPSEEK_DEFAULT_MODEL;
+  if (provider === 'ollama') return (cfg && cfg.ol && cfg.ol.olModel) || settings.ollamaModel || OLLAMA_DEFAULT_MODEL;
+  return (cfg && cfg.model) || '';
+}
+function normalizeSpanUsage(r) {
+  if (!r || !r.usage) return null;
+  const u = r.usage;
+  return {
+    in: Number(u.in) || 0,
+    out: Number(u.out) || 0,
+    cacheRead: Number(u.cacheRead) || 0,
+    turns: Number(u.turns) || 0,
+    estimated: Boolean(u.estimated),
+  };
+}
+function recomputeTraceStats(t) {
+  const spans = Array.isArray(t.spans) ? t.spans : [];
+  let toolCount = 0;
+  let delegationCount = 0;
+  let costRaw = 0;
+  let hasExecCost = false;
+  let fallbackCostRaw = 0;
+  const usage = { in: 0, out: 0, cacheRead: 0, turns: 0, estimated: false };
+  const botsSet = new Set();
+  if (t.bot) botsSet.add(t.bot);
+  const filesArr = [];
+  const filesSet = new Set();
+
+  for (const sp of spans) {
+    if (!sp) continue;
+    if (sp.kind === 'tool') toolCount++;
+    if (sp.kind === 'delegation') delegationCount++;
+    if (sp.bot) botsSet.add(sp.bot);
+    if (Array.isArray(sp.files)) {
+      for (const f of sp.files) {
+        if (f && !filesSet.has(f) && filesArr.length < TRACE_MAX_FILES) {
+          filesSet.add(f);
+          filesArr.push(f);
+        }
+      }
+    }
+    const isExecSpan = sp.kind === 'run' || sp.kind === 'failover';
+    if (isExecSpan) {
+      if (Number(sp.cost) > 0) { costRaw += Number(sp.cost); hasExecCost = true; }
+      if (sp.usage && typeof sp.usage === 'object') {
+        usage.in += Number(sp.usage.in) || 0;
+        usage.out += Number(sp.usage.out) || 0;
+        usage.cacheRead += Number(sp.usage.cacheRead) || 0;
+        usage.turns += Number(sp.usage.turns) || 0;
+        if (sp.usage.estimated) usage.estimated = true;
+      }
+    } else if (Number(sp.cost) > 0) {
+      fallbackCostRaw += Number(sp.cost);
+    }
+  }
+  const finalCostRaw = hasExecCost ? costRaw : fallbackCostRaw;
+  t.spanCount = spans.length;
+  t.toolCount = toolCount;
+  t.delegationCount = delegationCount;
+  t.cost = Math.round(finalCostRaw * 1000000) / 1000000;
+  t.usage = usage;
+  t.bots = [...botsSet];
+  t.files = filesArr;
+}
+function traceSummary(t) {
+  return {
+    id: t.id,
+    chatId: t.chatId || '',
+    chatTitle: t.chatTitle || '',
+    source: t.source || 'whatsapp',
+    bot: t.bot || DEFAULT_BOT,
+    botName: t.botName || '',
+    provider: t.provider || '',
+    model: t.model || '',
+    prompt: t.prompt || '',
+    status: t.status || 'done',
+    error: t.error || '',
+    startedAt: Number(t.startedAt) || 0,
+    endedAt: t.endedAt === null || t.endedAt === undefined ? null : Number(t.endedAt),
+    ms: Number(t.ms) || 0,
+    cost: Number(t.cost) || 0,
+    usage: t.usage ? {
+      in: Number(t.usage.in) || 0,
+      out: Number(t.usage.out) || 0,
+      cacheRead: Number(t.usage.cacheRead) || 0,
+      turns: Number(t.usage.turns) || 0,
+      estimated: Boolean(t.usage.estimated),
+    } : { in: 0, out: 0, cacheRead: 0, turns: 0, estimated: false },
+    spanCount: Number(t.spanCount) || 0,
+    toolCount: Number(t.toolCount) || 0,
+    delegationCount: Number(t.delegationCount) || 0,
+    droppedSpans: Number(t.droppedSpans) || 0,
+    bots: Array.isArray(t.bots) ? t.bots : [],
+    files: Array.isArray(t.files) ? t.files : [],
+  };
+}
+function traceDetail(t) {
+  const spans = (Array.isArray(t.spans) ? t.spans : []).slice().sort((a, b) => (a.startedAt || 0) - (b.startedAt || 0));
+  const edges = [];
+  const fileMap = new Map();
+  for (const sp of spans) {
+    if (sp.parentSpanId !== null && sp.parentSpanId !== undefined) {
+      edges.push({ from: sp.parentSpanId, to: sp.id, kind: sp.kind });
+    }
+    if (Array.isArray(sp.files) && sp.files.length) {
+      const isWrite = Boolean(sp.meta && sp.meta.fileOp === 'write');
+      for (const f of sp.files) {
+        if (!f) continue;
+        let rec = fileMap.get(f);
+        if (!rec) { rec = { path: f, reads: 0, writes: 0, total: 0 }; fileMap.set(f, rec); }
+        if (isWrite) rec.writes++; else rec.reads++;
+        rec.total++;
+      }
+    }
+  }
+  const fileStats = [...fileMap.values()].sort((a, b) => (b.total - a.total) || a.path.localeCompare(b.path));
+  return { ...traceSummary(t), spans, edges, fileStats };
+}
+function flushTracesSave() {
+  if (tracesSaveTimer) { clearTimeout(tracesSaveTimer); tracesSaveTimer = null; }
+  saveState('traces', TRACES_FILE, traces);
+}
+function scheduleTracesSave() {
+  if (tracesSaveTimer) return;
+  tracesSaveTimer = setTimeout(() => {
+    tracesSaveTimer = null;
+    saveState('traces', TRACES_FILE, traces);
+  }, 2000);
+  if (tracesSaveTimer.unref) tracesSaveTimer.unref();
+}
+function traceEmit(ev) {
+  if (!traceListeners.size) return;
+  for (const write of [...traceListeners]) {
+    try { write(ev); } catch { traceListeners.delete(write); }
+  }
+}
+function evictOldTraces() {
+  while (traces.length >= MAX_TRACES) {
+    const idx = traces.findIndex((x) => x.status !== 'running');
+    if (idx === -1) break;
+    const removed = traces.splice(idx, 1)[0];
+    if (removed) traceIndex.delete(removed.id);
+  }
+}
+function traceStart(info) {
+  evictOldTraces();
+  const now = Date.now();
+  const id = 'tr_' + crypto.randomBytes(4).toString('hex');
+  const chatId = String((info && info.chatId) || '');
+  const botInfo = (info && info.bot && info.botName)
+    ? { id: info.bot, name: info.botName }
+    : traceBotInfo(info && info.bot, chatId);
+  const t = {
+    id,
+    chatId,
+    chatTitle: (info && info.chatTitle) || traceChatTitle(chatId),
+    source: traceSourceFor(chatId, info && info.source),
+    bot: botInfo.id,
+    botName: botInfo.name,
+    provider: String((info && info.provider) || ''),
+    model: String((info && info.model) || ''),
+    prompt: safeTraceText(info && info.prompt, 200),
+    status: 'running',
+    error: '',
+    startedAt: now,
+    endedAt: null,
+    ms: 0,
+    cost: 0,
+    usage: { in: 0, out: 0, cacheRead: 0, turns: 0, estimated: false },
+    spanCount: 0,
+    toolCount: 0,
+    delegationCount: 0,
+    droppedSpans: 0,
+    bots: [botInfo.id],
+    files: [],
+    spans: [],
+  };
+  traces.push(t);
+  traceIndex.set(id, t);
+  scheduleTracesSave();
+  traceEmit({ type: 'trace_start', trace: traceSummary(t) });
+  return t;
+}
+function spanStart(traceId, info) {
+  const t = traceIndex.get(traceId);
+  if (!t) return null;
+  if (!Array.isArray(t.spans)) t.spans = [];
+  if (t.spans.length >= MAX_SPANS_PER_TRACE) {
+    t.droppedSpans = (t.droppedSpans || 0) + 1;
+    scheduleTracesSave();
+    return null;
+  }
+  const now = Date.now();
+  const seq = (t._spanSeq || t.spans.length) + 1;
+  t._spanSeq = seq;
+  const chatId = String((info && info.chatId) || t.chatId || '');
+  const botInfo = (info && info.bot && info.botName)
+    ? { id: info.bot, name: info.botName }
+    : traceBotInfo(info && info.bot, chatId);
+  const files = Array.isArray(info && info.files) ? info.files.filter(Boolean) : [];
+  const sp = {
+    id: 'sp_' + seq,
+    traceId,
+    parentSpanId: (info && info.parentSpanId !== undefined) ? info.parentSpanId : null,
+    kind: String((info && info.kind) || 'run'),
+    name: String((info && info.name) || ''),
+    label: String((info && info.label) || (info && info.name) || ''),
+    chatId,
+    bot: botInfo.id,
+    botName: botInfo.name,
+    provider: String((info && info.provider) || t.provider || ''),
+    model: String((info && info.model) || ''),
+    status: 'running',
+    error: '',
+    startedAt: now,
+    endedAt: null,
+    ms: 0,
+    cost: 0,
+    usage: null,
+    input: safeTraceText(info && info.input, 600),
+    output: '',
+    files,
+    meta: (info && info.meta && typeof info.meta === 'object') ? { ...info.meta } : {},
+  };
+  t.spans.push(sp);
+  recomputeTraceStats(t);
+  scheduleTracesSave();
+  traceEmit({ type: 'span_start', traceId, span: sp });
+  return sp;
+}
+function spanUpdate(traceId, spanId, patch) {
+  const t = traceIndex.get(traceId);
+  if (!t || !Array.isArray(t.spans) || !patch || typeof patch !== 'object') return null;
+  const sp = t.spans.find((x) => x.id === spanId);
+  if (!sp) return null;
+  const cleanPatch = {};
+  if (patch.model !== undefined) { sp.model = String(patch.model || ''); cleanPatch.model = sp.model; if (sp.parentSpanId === null && sp.model) t.model = sp.model; }
+  if (patch.label !== undefined) { sp.label = String(patch.label || ''); cleanPatch.label = sp.label; }
+  if (patch.provider !== undefined) { sp.provider = String(patch.provider || ''); cleanPatch.provider = sp.provider; }
+  if (Array.isArray(patch.files)) { sp.files = patch.files.filter(Boolean); cleanPatch.files = sp.files; }
+  if (patch.meta && typeof patch.meta === 'object') { sp.meta = { ...(sp.meta || {}), ...patch.meta }; cleanPatch.meta = sp.meta; }
+  recomputeTraceStats(t);
+  scheduleTracesSave();
+  traceEmit({ type: 'span_update', traceId, spanId, patch: cleanPatch });
+  return sp;
+}
+function spanEnd(traceId, spanId, info) {
+  const t = traceIndex.get(traceId);
+  if (!t || !Array.isArray(t.spans)) return null;
+  const sp = t.spans.find((x) => x.id === spanId);
+  if (!sp) return null;
+  const now = Date.now();
+  const d = info || {};
+  sp.status = String(d.status || (d.error ? 'error' : 'done'));
+  sp.error = d.error ? safeTraceText(d.error, 400) : '';
+  sp.endedAt = now;
+  sp.ms = d.ms !== undefined ? Number(d.ms) : Math.max(0, now - (sp.startedAt || now));
+  if (d.cost !== undefined) sp.cost = Math.round((Number(d.cost) || 0) * 1000000) / 1000000;
+  if (d.usage !== undefined) sp.usage = d.usage;
+  if (d.output !== undefined) sp.output = safeTraceText(d.output, 600);
+  if (d.model) sp.model = String(d.model);
+  if (d.meta && typeof d.meta === 'object') sp.meta = { ...(sp.meta || {}), ...d.meta };
+  recomputeTraceStats(t);
+  scheduleTracesSave();
+  const tracePatch = {
+    spanCount: t.spanCount,
+    toolCount: t.toolCount,
+    delegationCount: t.delegationCount,
+    droppedSpans: t.droppedSpans,
+    cost: t.cost,
+    usage: t.usage,
+    bots: t.bots,
+    files: t.files,
+  };
+  traceEmit({ type: 'span_end', traceId, span: sp, tracePatch });
+  return sp;
+}
+function traceEnd(traceId, info) {
+  const t = traceIndex.get(traceId);
+  if (!t) return null;
+  const now = Date.now();
+  const d = info || {};
+  t.status = String(d.status || (d.error ? 'error' : 'done'));
+  t.error = d.error ? safeTraceText(d.error, 400) : '';
+  if (d.provider) t.provider = String(d.provider);
+  if (d.model) t.model = String(d.model);
+  t.endedAt = now;
+  t.ms = Math.max(0, now - (t.startedAt || now));
+  recomputeTraceStats(t);
+  flushTracesSave();
+  const summary = traceSummary(t);
+  traceEmit({ type: 'trace_end', trace: summary });
+  return summary;
+}
+function traceHelloList() {
+  const sorted = traces.slice().sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0));
+  const runningList = sorted.filter((t) => t.status === 'running');
+  const finishedList = sorted.filter((t) => t.status !== 'running').slice(0, 30);
+  return [...runningList, ...finishedList].map(traceSummary);
+}
+function listTraces(params) {
+  const p = params || {};
+  const limit = Math.min(100, Math.max(1, Number(p.limit) || 50));
+  const status = String(p.status || '').trim();
+  const bot = String(p.bot || '').trim();
+  const chatId = String(p.chatId || '').trim();
+  const q = String(p.q || '').trim().toLowerCase();
+  const activeCount = traces.filter((t) => t.status === 'running').length;
+  let items = traces.slice().sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0));
+  if (status && status !== 'all') items = items.filter((t) => t.status === status);
+  if (bot) items = items.filter((t) => t.bot === bot || (Array.isArray(t.bots) && t.bots.includes(bot)));
+  if (chatId) items = items.filter((t) => t.chatId === chatId);
+  if (q) {
+    items = items.filter((t) => {
+      const hay = [
+        t.id, t.chatId, t.chatTitle, t.source, t.bot, t.botName, t.provider, t.model, t.prompt, t.error,
+        ...(Array.isArray(t.bots) ? t.bots : []),
+        ...(Array.isArray(t.files) ? t.files : []),
+      ].join(' ').toLowerCase();
+      if (hay.includes(q)) return true;
+      if (Array.isArray(t.spans)) {
+        for (const sp of t.spans) {
+          if ((String(sp.name || '') + ' ' + String(sp.label || '')).toLowerCase().includes(q)) return true;
+        }
+      }
+      return false;
+    });
+  }
+  return { traces: items.slice(0, limit).map(traceSummary), activeCount };
+}
+function clearFinishedTraces() {
+  const before = traces.length;
+  const kept = [];
+  traceIndex.clear();
+  for (const t of traces) {
+    if (t.status === 'running') {
+      kept.push(t);
+      traceIndex.set(t.id, t);
+    }
+  }
+  traces = kept;
+  const cleared = before - kept.length;
+  flushTracesSave();
+  traceEmit({ type: 'traces_clear' });
+  return { ok: true, cleared };
+}
+// Boot recovery: load persisted traces and close any running traces/spans left by a restart.
+(function loadAndRecoverTraces() {
+  const raw = loadState('traces', TRACES_FILE, []);
+  if (!Array.isArray(raw)) return;
+  let dirty = false;
+  const now = Date.now();
+  for (const t of raw) {
+    if (!t || !t.id) continue;
+    if (!Array.isArray(t.spans)) t.spans = [];
+    if (t.status === 'running') {
+      t.status = 'stopped';
+      t.error = t.error || 'ponte reiniciada';
+      t.endedAt = t.endedAt || now;
+      t.ms = t.ms || Math.max(0, t.endedAt - (t.startedAt || t.endedAt));
+      dirty = true;
+    }
+    for (const sp of t.spans) {
+      if (sp && sp.status === 'running') {
+        sp.status = 'stopped';
+        sp.error = sp.error || 'ponte reiniciada';
+        sp.endedAt = sp.endedAt || t.endedAt || now;
+        sp.ms = sp.ms || Math.max(0, sp.endedAt - (sp.startedAt || sp.endedAt));
+        dirty = true;
+      }
+    }
+    recomputeTraceStats(t);
+    traces.push(t);
+    traceIndex.set(t.id, t);
+  }
+  if (traces.length > MAX_TRACES) {
+    traces = traces.slice(-MAX_TRACES);
+    traceIndex.clear();
+    for (const t of traces) traceIndex.set(t.id, t);
+    dirty = true;
+  }
+  if (dirty) saveState('traces', TRACES_FILE, traces);
+})();
+
 // ---------- Smart Model Router + Automatic Failover + Multi-Model Council ----------
 function isProviderAvailable(p) {
   if (p === 'claude') return Boolean(CLAUDE_BIN && (CLAUDE_BIN === 'claude' || fs.existsSync(CLAUDE_BIN)));
@@ -1986,7 +2590,7 @@ async function invokeProviderOnce(provider, chatId, actualPrompt, cfg, opts, onA
   if (provider === 'opencode') {
     const text = !opts.resume ? antigravityPrompt(chatId, effectiveBot, 'opencode') + '\n\n---\n\n' + actualPrompt : actualPrompt;
     const model = opts.modelOverride || cfg.oc.ocModel || settings.opencodeModel || OPENCODE_DEFAULT_MODEL;
-    return runOpenCode(chatId, text, { model, resume: opts.resume, botId: effectiveBot.id, sandboxed: isSandboxed, readOnly: opts.readOnly, displayPrompt });
+    return runOpenCode(chatId, text, { model, resume: opts.resume, botId: effectiveBot.id, sandboxed: isSandboxed, readOnly: opts.readOnly, displayPrompt }, onActivity, onEvent);
   }
   if (provider === 'copilot') {
     const text = !opts.resume ? antigravityPrompt(chatId, effectiveBot, 'copilot') + '\n\n---\n\n' + actualPrompt : actualPrompt;
@@ -2019,10 +2623,72 @@ async function invokeProviderOnce(provider, chatId, actualPrompt, cfg, opts, onA
   }
   if (provider === 'openai_compat') {
     const model = opts.modelOverride || cfg.model;
-    return runOpenAiCompat(chatId, actualPrompt, { model, resume: opts.resume, bot: effectiveBot, readOnly: opts.readOnly, displayPrompt }, onActivity);
+    return runOpenAiCompat(chatId, actualPrompt, { model, resume: opts.resume, bot: effectiveBot, readOnly: opts.readOnly, displayPrompt }, onActivity, onEvent);
   }
   const model = opts.modelOverride || cfg.model;
   return runClaude(chatId, actualPrompt, { model, effort: cfg.effort, ...opts, bot: effectiveBot, displayPrompt }, onActivity, onEvent);
+}
+
+function makeSpanEventWrapper(traceId, runSpan, openToolSpans, chatId, innerOnEvent) {
+  return (ev) => {
+    if (innerOnEvent) {
+      try { innerOnEvent(ev); } catch {}
+    }
+    if (!traceId || !runSpan || !ev || typeof ev !== 'object') return;
+    if (ev.type === 'system' && ev.subtype === 'init' && ev.model) {
+      spanUpdate(traceId, runSpan.id, { model: String(ev.model) });
+    }
+    if (ev.type === 'assistant' && ev.message && Array.isArray(ev.message.content)) {
+      for (const b of ev.message.content) {
+        if (!b || b.type !== 'tool_use') continue;
+        const tid = String(b.id || ('tool-' + crypto.randomBytes(3).toString('hex')));
+        if (openToolSpans.has(tid)) continue;
+        const tname = String(b.name || 'tool');
+        const files = extractTraceFiles(b.input);
+        const fileOp = toolFileOp(tname);
+        const tSpan = spanStart(traceId, {
+          parentSpanId: runSpan.id,
+          kind: 'tool',
+          name: tname,
+          label: describeTool(tname),
+          chatId,
+          bot: runSpan.bot,
+          botName: runSpan.botName,
+          provider: runSpan.provider,
+          model: runSpan.model,
+          input: b.input,
+          files,
+          meta: { toolUseId: tid, fileOp },
+        });
+        if (tSpan) openToolSpans.set(tid, tSpan);
+      }
+    }
+    if (ev.type === 'user' && ev.message && Array.isArray(ev.message.content)) {
+      for (const b of ev.message.content) {
+        if (!b || b.type !== 'tool_result') continue;
+        const tid = String(b.tool_use_id || '');
+        const tSpan = openToolSpans.get(tid);
+        if (!tSpan) continue;
+        openToolSpans.delete(tid);
+        const rawText = Array.isArray(b.content)
+          ? b.content.map((x) => (x && x.text) || (typeof x === 'string' ? x : '')).join('\n')
+          : (b.content !== undefined && b.content !== null ? b.content : '');
+        const isErr = Boolean(b.is_error);
+        spanEnd(traceId, tSpan.id, {
+          status: isErr ? 'error' : 'done',
+          error: isErr ? rawText : '',
+          output: rawText,
+        });
+      }
+    }
+  };
+}
+function closeOpenToolSpans(traceId, openToolSpans, status, errMsg) {
+  if (!traceId || !openToolSpans || !openToolSpans.size) return;
+  for (const tSpan of openToolSpans.values()) {
+    spanEnd(traceId, tSpan.id, { status: status || 'stopped', error: errMsg || '' });
+  }
+  openToolSpans.clear();
 }
 
 async function runAgent(chatId, prompt, opts, onActivity, onEvent) {
@@ -2043,24 +2709,124 @@ async function runAgent(chatId, prompt, opts, onActivity, onEvent) {
   const actualPrompt = sem.text ? sem.text + prompt : prompt;
   const displayPrompt = opts.displayPrompt || prompt;
   if (opts.readOnly) readOnlyRuns.add(chatId);
+
+  const traceEnabled = !opts.noTrace;
+  const botInfo = traceBotInfo(cfg.bot, chatId);
+  const initModel = effectiveModelFor(provider, cfg, modelOverride);
+  const ownTrace = traceEnabled && !opts.traceId;
+  let traceId = traceEnabled ? (opts.traceId || '') : '';
+  const origParentSpanId = opts.traceId ? (opts.parentSpanId || null) : null;
+  let runSpan = null;
+  let runSpanClosed = false;
+  const openToolSpans = new Map();
+  const prevCtx = activeTraceCtx.get(chatId);
+  let lastResult = null;
+  let caughtErr = null;
+  let usedProvider = provider;
+  let finalModel = initModel;
+
+  if (traceEnabled) {
+    if (ownTrace) {
+      const tr = traceStart({
+        chatId,
+        source: opts.traceSource,
+        bot: botInfo.id,
+        botName: botInfo.name,
+        provider,
+        model: initModel,
+        prompt: displayPrompt,
+      });
+      traceId = tr.id;
+    }
+    runSpan = spanStart(traceId, {
+      parentSpanId: origParentSpanId,
+      kind: 'run',
+      name: botInfo.id,
+      label: botInfo.name + ' (' + (PROVIDERS[provider] || provider) + ')',
+      chatId,
+      bot: botInfo.id,
+      botName: botInfo.name,
+      provider,
+      model: initModel,
+      input: displayPrompt,
+    });
+    if (runSpan) activeTraceCtx.set(chatId, { traceId, spanId: runSpan.id });
+  }
+
   try {
-    let r = await invokeProviderOnce(provider, chatId, actualPrompt, cfg, { ...opts, modelOverride, displayPrompt }, onActivity, onEvent);
-    let usedProvider = provider;
+    const wrappedOnEvent = traceEnabled
+      ? makeSpanEventWrapper(traceId, runSpan, openToolSpans, chatId, onEvent)
+      : onEvent;
+    let r = await invokeProviderOnce(provider, chatId, actualPrompt, cfg, { ...opts, modelOverride, displayPrompt }, onActivity, wrappedOnEvent);
+    lastResult = r;
+    usedProvider = (r && r.provider) || provider;
+    if (runSpan && runSpan.model) finalModel = runSpan.model;
     let fallbackFrom = '';
     if (r && r.error && !r.stopped && !opts.noFallback && routing.enabled) {
       const order = Array.isArray(routing.fallbackOrder) && routing.fallbackOrder.length
         ? routing.fallbackOrder
         : ['antigravity', 'claude', 'copilot', 'opencode', 'openai_compat'];
+      // Close failed initial run span before opening failover spans under the same original parent
+      if (traceEnabled && runSpan && !runSpanClosed) {
+        closeOpenToolSpans(traceId, openToolSpans, 'error', r.error);
+        spanEnd(traceId, runSpan.id, {
+          status: 'error',
+          error: r.error,
+          output: r.text || '',
+          cost: (r.usage && Number(r.usage.cost)) || 0,
+          usage: normalizeSpanUsage(r),
+        });
+        runSpanClosed = true;
+      }
       // The next provider starts a fresh session: give it the conversation so far (runTurn passes it in opts.handoff).
       const failoverPrompt = opts.handoff && opts.basePrompt !== undefined ? (sem.text || '') + opts.handoff + opts.basePrompt : actualPrompt;
       for (const nextProv of order) {
         if (!PROVIDERS[nextProv] || nextProv === provider || !isProviderAvailable(nextProv)) continue;
         log('provider failover:', provider, '->', nextProv, 'reason:', String(r.error).slice(0, 120));
-        const r2 = await invokeProviderOnce(nextProv, chatId, failoverPrompt, cfg, { ...opts, resume: undefined, modelOverride: '', noFallback: true, displayPrompt }, onActivity, onEvent);
+        const foModel = effectiveModelFor(nextProv, cfg, '');
+        const foOpenTools = new Map();
+        const foSpan = traceEnabled ? spanStart(traceId, {
+          parentSpanId: origParentSpanId,
+          kind: 'failover',
+          name: nextProv,
+          label: 'Failover: ' + (PROVIDERS[nextProv] || nextProv),
+          chatId,
+          bot: botInfo.id,
+          botName: botInfo.name,
+          provider: nextProv,
+          model: foModel,
+          input: displayPrompt,
+          meta: { failoverFrom: provider },
+        }) : null;
+        if (foSpan) activeTraceCtx.set(chatId, { traceId, spanId: foSpan.id });
+        const foOnEvent = traceEnabled
+          ? makeSpanEventWrapper(traceId, foSpan, foOpenTools, chatId, onEvent)
+          : onEvent;
+        let r2;
+        try {
+          r2 = await invokeProviderOnce(nextProv, chatId, failoverPrompt, cfg, { ...opts, resume: undefined, modelOverride: '', noFallback: true, displayPrompt }, onActivity, foOnEvent);
+        } catch (foErr) {
+          closeOpenToolSpans(traceId, foOpenTools, 'error', foErr && foErr.message);
+          if (foSpan) spanEnd(traceId, foSpan.id, { status: 'error', error: (foErr && foErr.message) || 'erro no failover' });
+          continue;
+        }
+        const foStatus = r2 && r2.stopped ? 'stopped' : (r2 && r2.error) ? 'error' : 'done';
+        closeOpenToolSpans(traceId, foOpenTools, foStatus === 'done' ? 'stopped' : foStatus, (r2 && r2.error) || '');
+        if (foSpan) {
+          spanEnd(traceId, foSpan.id, {
+            status: foStatus,
+            error: (r2 && r2.error) || '',
+            output: (r2 && r2.text) || '',
+            cost: (r2 && r2.usage && Number(r2.usage.cost)) || 0,
+            usage: normalizeSpanUsage(r2),
+          });
+        }
         if (r2 && !r2.error && !r2.stopped) {
           fallbackFrom = provider;
           usedProvider = nextProv;
+          finalModel = (foSpan && foSpan.model) || foModel;
           r = r2;
+          lastResult = r;
           audit({ action: 'provider-failover', chatId, from: provider, to: nextProv, bot: cfg.bot.id });
           break;
         }
@@ -2079,8 +2845,32 @@ async function runAgent(chatId, prompt, opts, onActivity, onEvent) {
       notifyPush({ title: 'Alerta de custo', body: 'Execucao custou USD ' + Number(r.usage.cost).toFixed(2) + ' (limite por tarefa: USD ' + alertUsd.toFixed(2) + ')', chatId, url: costUrl });
     }
     return r;
+  } catch (err) {
+    caughtErr = err;
+    throw err;
   } finally {
     if (opts.readOnly) readOnlyRuns.delete(chatId);
+    if (traceEnabled) {
+      const r = lastResult;
+      const status = caughtErr ? 'error' : (r && r.stopped ? 'stopped' : (r && r.error) ? 'error' : 'done');
+      const errText = (caughtErr && caughtErr.message) || (r && r.error) || '';
+      closeOpenToolSpans(traceId, openToolSpans, status === 'done' ? 'stopped' : status, errText);
+      if (runSpan && !runSpanClosed) {
+        spanEnd(traceId, runSpan.id, {
+          status,
+          error: errText,
+          output: (r && r.text) || '',
+          cost: (r && r.usage && Number(r.usage.cost)) || 0,
+          usage: normalizeSpanUsage(r),
+        });
+        runSpanClosed = true;
+      }
+      if (ownTrace && traceId) {
+        traceEnd(traceId, { status, error: errText, provider: usedProvider, model: finalModel });
+      }
+      if (prevCtx !== undefined) activeTraceCtx.set(chatId, prevCtx);
+      else activeTraceCtx.delete(chatId);
+    }
   }
 }
 
@@ -2093,42 +2883,148 @@ async function runCouncil(prompt, opts = {}) {
   if (!wanted.length) throw new Error('nenhum provedor disponível para o Conselho');
   const councilId = crypto.randomBytes(4).toString('hex');
   const started = Date.now();
-  const opinions = await Promise.all(wanted.map(async (prov) => {
-    const cid = 'council:' + councilId + ':' + prov;
-    const t0 = Date.now();
-    const r = await runAgent(cid, 'Você faz parte de um Conselho multi-modelo (modo consulta). Responda de forma objetiva, direta e estruturada em português do Brasil.\n\nPergunta:\n' + q, {
-      bot: opts.bot, readOnly: true, noSteer: true, noFallback: true, noRouting: true, skipSemantic: true, providerOverride: prov,
+  const parent = opts.chatId ? activeTraceCtx.get(opts.chatId) : null;
+  const councilBot = traceBotInfo(opts.bot, opts.chatId || '');
+  const councilChatId = opts.chatId || ('council:' + councilId);
+  let councilTraceId = '';
+  let councilOwnTrace = false;
+  let councilSpan = null;
+  if (parent) {
+    councilTraceId = parent.traceId;
+    councilSpan = spanStart(councilTraceId, {
+      parentSpanId: parent.spanId,
+      kind: 'council',
+      name: 'council',
+      label: 'Conselho (' + wanted.length + ' modelos)',
+      chatId: councilChatId,
+      bot: councilBot.id,
+      botName: councilBot.name,
+      provider: 'council',
+      model: wanted.join(','),
+      input: q,
+      meta: { councilId, providers: wanted },
     });
-    return {
-      provider: prov,
-      label: PROVIDERS[prov] || prov,
-      text: r && !r.error ? (r.text || '') : '',
-      error: r && r.error ? String(r.error) : '',
-      ms: (r && r.usage && r.usage.ms) || (Date.now() - t0),
-      cost: (r && r.usage && r.usage.cost) || 0,
-    };
-  }));
-  const okOps = opinions.filter((o) => !o.error && o.text);
-  let synthesis = '';
-  if (okOps.length >= 2) {
-    const synthProv = (settings.proactivity && settings.proactivity.triageProvider && isProviderAvailable(settings.proactivity.triageProvider))
-      ? settings.proactivity.triageProvider
-      : okOps[0].provider;
-    const synthPrompt = 'Sintetize as respostas abaixo de múltiplos modelos para a pergunta do usuário.\n' +
-      'Indique brevemente: (1) Consenso, (2) Divergências importantes e (3) Recomendação final.\n\n' +
-      'Pergunta: ' + q + '\n\n' +
-      okOps.map((o) => '### ' + o.label + '\n' + o.text.slice(0, 2500)).join('\n\n');
-    const sr = await runAgent('council:' + councilId + ':synth', synthPrompt, {
-      readOnly: true, noSteer: true, noFallback: true, noRouting: true, skipSemantic: true, providerOverride: synthProv,
+  } else {
+    councilOwnTrace = true;
+    const tr = traceStart({
+      chatId: councilChatId,
+      source: 'council',
+      bot: councilBot.id,
+      botName: councilBot.name,
+      provider: 'council',
+      model: wanted.join(','),
+      prompt: q,
     });
-    if (sr && !sr.error) synthesis = sr.text || '';
-  } else if (okOps.length === 1) {
-    synthesis = okOps[0].text;
+    councilTraceId = tr.id;
+    councilSpan = spanStart(councilTraceId, {
+      parentSpanId: null,
+      kind: 'council',
+      name: 'council',
+      label: 'Conselho (' + wanted.length + ' modelos)',
+      chatId: councilChatId,
+      bot: councilBot.id,
+      botName: councilBot.name,
+      provider: 'council',
+      model: wanted.join(','),
+      input: q,
+      meta: { councilId, providers: wanted },
+    });
   }
-  const totalMs = Date.now() - started;
-  const totalCost = opinions.reduce((acc, o) => acc + (Number(o.cost) || 0), 0);
-  audit({ action: 'council', id: councilId, providers: wanted, ms: totalMs, cost: totalCost });
-  return { id: councilId, prompt: q, opinions, synthesis, ms: totalMs, cost: totalCost };
+  try {
+    const opinions = await Promise.all(wanted.map(async (prov) => {
+      const cid = 'council:' + councilId + ':' + prov;
+      const t0 = Date.now();
+      const opSpan = spanStart(councilTraceId, {
+        parentSpanId: councilSpan ? councilSpan.id : null,
+        kind: 'council_opinion',
+        name: prov,
+        label: 'Opinião: ' + (PROVIDERS[prov] || prov),
+        chatId: cid,
+        bot: councilBot.id,
+        botName: councilBot.name,
+        provider: prov,
+        model: '',
+        input: q,
+      });
+      const r = await runAgent(cid, 'Você faz parte de um Conselho multi-modelo (modo consulta). Responda de forma objetiva, direta e estruturada em português do Brasil.\n\nPergunta:\n' + q, {
+        bot: opts.bot, readOnly: true, noSteer: true, noFallback: true, noRouting: true, skipSemantic: true, providerOverride: prov,
+        traceId: councilTraceId, parentSpanId: opSpan ? opSpan.id : (councilSpan ? councilSpan.id : null),
+      });
+      const opErr = r && r.error ? String(r.error) : '';
+      const opText = r && !r.error ? (r.text || '') : '';
+      const opCost = (r && r.usage && r.usage.cost) || 0;
+      if (opSpan) {
+        spanEnd(councilTraceId, opSpan.id, {
+          status: r && r.stopped ? 'stopped' : opErr ? 'error' : 'done',
+          error: opErr,
+          output: opText,
+          cost: opCost,
+          usage: normalizeSpanUsage(r),
+        });
+      }
+      return {
+        provider: prov,
+        label: PROVIDERS[prov] || prov,
+        text: opText,
+        error: opErr,
+        ms: (r && r.usage && r.usage.ms) || (Date.now() - t0),
+        cost: opCost,
+      };
+    }));
+    const okOps = opinions.filter((o) => !o.error && o.text);
+    let synthesis = '';
+    let synthCost = 0;
+    if (okOps.length >= 2) {
+      const synthProv = (settings.proactivity && settings.proactivity.triageProvider && isProviderAvailable(settings.proactivity.triageProvider))
+        ? settings.proactivity.triageProvider
+        : okOps[0].provider;
+      const synthPrompt = 'Sintetize as respostas abaixo de múltiplos modelos para a pergunta do usuário.\n' +
+        'Indique brevemente: (1) Consenso, (2) Divergências importantes e (3) Recomendação final.\n\n' +
+        'Pergunta: ' + q + '\n\n' +
+        okOps.map((o) => '### ' + o.label + '\n' + o.text.slice(0, 2500)).join('\n\n');
+      const synthSpan = spanStart(councilTraceId, {
+        parentSpanId: councilSpan ? councilSpan.id : null,
+        kind: 'council_synth',
+        name: synthProv,
+        label: 'Síntese: ' + (PROVIDERS[synthProv] || synthProv),
+        chatId: 'council:' + councilId + ':synth',
+        bot: councilBot.id,
+        botName: councilBot.name,
+        provider: synthProv,
+        model: '',
+        input: q,
+      });
+      const sr = await runAgent('council:' + councilId + ':synth', synthPrompt, {
+        readOnly: true, noSteer: true, noFallback: true, noRouting: true, skipSemantic: true, providerOverride: synthProv,
+        traceId: councilTraceId, parentSpanId: synthSpan ? synthSpan.id : (councilSpan ? councilSpan.id : null),
+      });
+      if (sr && !sr.error) synthesis = sr.text || '';
+      synthCost = (sr && sr.usage && Number(sr.usage.cost)) || 0;
+      if (synthSpan) {
+        spanEnd(councilTraceId, synthSpan.id, {
+          status: sr && sr.stopped ? 'stopped' : (sr && sr.error) ? 'error' : 'done',
+          error: (sr && sr.error) || '',
+          output: synthesis,
+          cost: synthCost,
+          usage: normalizeSpanUsage(sr),
+        });
+      }
+    } else if (okOps.length === 1) {
+      synthesis = okOps[0].text;
+    }
+    const totalMs = Date.now() - started;
+    const totalCost = opinions.reduce((acc, o) => acc + (Number(o.cost) || 0), 0) + synthCost;
+    const cStatus = okOps.length ? 'done' : 'error';
+    const cErr = okOps.length ? '' : 'nenhum provedor respondeu';
+    if (councilSpan) spanEnd(councilTraceId, councilSpan.id, { status: cStatus, error: cErr, output: synthesis, cost: totalCost });
+    if (councilOwnTrace) traceEnd(councilTraceId, { status: cStatus, error: cErr });
+    audit({ action: 'council', id: councilId, providers: wanted, ms: totalMs, cost: totalCost });
+    return { id: councilId, prompt: q, opinions, synthesis, ms: totalMs, cost: totalCost };
+  } catch (e) {
+    if (councilSpan) spanEnd(councilTraceId, councilSpan.id, { status: 'error', error: e && e.message });
+    if (councilOwnTrace) traceEnd(councilTraceId, { status: 'error', error: e && e.message });
+    throw e;
+  }
 }
 
 // A bot limited to some MCP servers runs Claude Code with --strict-mcp-config and a file holding only those.
@@ -2580,7 +3476,7 @@ async function command(chatId, body) {
       if (!arg) return reply(chatId, 'Uso: /council <pergunta>\nConsulta 2–3 modelos em paralelo e sintetiza consensos e divergências.', true);
       reply(chatId, '🧠 Consultando o Conselho multi-modelo…', true).catch(() => {});
       try {
-        const resC = await runCouncil(arg, { bot: botOf(c).id });
+        const resC = await runCouncil(arg, { bot: botOf(c).id, chatId });
         const parts = ['*🧠 Conselho Multi-Modelo*'];
         if (resC.synthesis) parts.push('*Síntese:*\n' + resC.synthesis);
         for (const o of resC.opinions) {
@@ -2724,7 +3620,7 @@ async function handleWebCommandRaw(chatId, body) {
       enqueue(chatId, async () => {
         webEmit(chatId, { type: 'start', provider: providerOf(c), bot: botOf(c).id });
         try {
-          const resC = await runCouncil(arg, { bot: botOf(c).id });
+          const resC = await runCouncil(arg, { bot: botOf(c).id, chatId });
           const md = [
             '### 🧠 Conselho Multi-Modelo',
             resC.synthesis ? '**Síntese & Recomendação:**\n' + resC.synthesis : '',
@@ -3291,13 +4187,83 @@ function startAsk(targetId, body) {
   if (asks.size > 300) asks.delete(asks.keys().next().value);
   audit({ action: 'bot-ask', from, by: callerBot, to: target.id, id: a.id, preview: question.slice(0, 80) });
   emitAsk(a);
+  const parentCtx = activeTraceCtx.get(from);
+  const targetInfo = traceBotInfo(target, dId);
+  const delegCfg = runConfig(dc);
+  let delegTraceId = '';
+  let delegOwnTrace = false;
+  let delegSpan = null;
+  if (parentCtx) {
+    delegTraceId = parentCtx.traceId;
+    delegSpan = spanStart(delegTraceId, {
+      parentSpanId: parentCtx.spanId,
+      kind: 'delegation',
+      name: target.id,
+      label: 'Consultando ' + targetInfo.name,
+      chatId: dId,
+      bot: target.id,
+      botName: targetInfo.name,
+      provider: delegCfg.provider,
+      model: effectiveModelFor(delegCfg.provider, delegCfg, ''),
+      input: question,
+      meta: { askId: a.id, from, byBot: callerBot },
+    });
+  } else {
+    delegOwnTrace = true;
+    const tr = traceStart({
+      chatId: dId,
+      source: 'deleg',
+      bot: target.id,
+      botName: targetInfo.name,
+      provider: delegCfg.provider,
+      model: effectiveModelFor(delegCfg.provider, delegCfg, ''),
+      prompt: question,
+    });
+    delegTraceId = tr.id;
+    delegSpan = spanStart(delegTraceId, {
+      parentSpanId: null,
+      kind: 'delegation',
+      name: target.id,
+      label: 'Consultando ' + targetInfo.name,
+      chatId: dId,
+      bot: target.id,
+      botName: targetInfo.name,
+      provider: delegCfg.provider,
+      model: effectiveModelFor(delegCfg.provider, delegCfg, ''),
+      input: question,
+      meta: { askId: a.id, from, byBot: callerBot },
+    });
+  }
   a.promise = new Promise((resolve) => enqueue(dId, async () => {
     const prompt = '[Pedido do bot ' + (bots[callerBot] ? botLabel(bots[callerBot]) : callerBot) + ' (delegação). Sua resposta final volta para ele, não para o usuário: responda de forma completa e objetiva.]\n\n' + question;
-    const r = await runTurn(dId, null, prompt, null, null, null, { noSteer: true, displayPrompt: question });
+    let r = { error: 'erro interno' };
+    try {
+      r = await runTurn(dId, null, prompt, null, null, null, {
+        noSteer: true,
+        displayPrompt: question,
+        ...(delegTraceId ? { traceId: delegTraceId, parentSpanId: delegSpan ? delegSpan.id : null } : {}),
+      });
+    } catch (e) {
+      r = { error: (e && e.message) || 'erro na delegação' };
+    }
     a.ms = Date.now() - a.started;
     a.status = r.stopped ? 'stopped' : r.error ? 'error' : 'done';
     a.answer = r.text || ''; a.error = r.error || (r.stopped ? 'interrompido' : '');
-    recordRun(dId, { prompt: question.slice(0, 80), ms: a.ms, cost: r.usage ? r.usage.cost : 0, error: a.error || undefined });
+    const delegCost = r.usage ? Number(r.usage.cost) || 0 : 0;
+    if (delegSpan) {
+      spanEnd(delegTraceId, delegSpan.id, {
+        status: a.status,
+        output: a.answer,
+        error: a.error,
+        ms: a.ms,
+        cost: delegCost,
+        usage: normalizeSpanUsage(r),
+      });
+    }
+    if (delegOwnTrace && delegTraceId) {
+      traceEnd(delegTraceId, { status: a.status, error: a.error });
+    }
+    recordRun(dId, { prompt: question.slice(0, 80), ms: a.ms, cost: delegCost, error: a.error || undefined });
     emitAsk(a);
     resolve(a);
   }));
@@ -3500,7 +4466,7 @@ function runSchedule(s, trigger = 'schedule', payload = '') {
       '\n\n' + s.prompt +
       (payload ? '\n\n' + wrapUntrusted(trigger, payload) : '');
     const started = Date.now();
-    const bgOpts = { bot: s.bot, noSteer: true, readOnly: Boolean(s.readOnly), displayPrompt: s.description || s.prompt };
+    const bgOpts = { bot: s.bot, noSteer: true, readOnly: Boolean(s.readOnly), displayPrompt: s.description || s.prompt, traceSource: 'schedule' };
     if (!s.bot && pro.backgroundProvider) bgOpts.providerOverride = pro.backgroundProvider;
     if (!s.bot && pro.backgroundModel) bgOpts.modelOverride = pro.backgroundModel;
     const r = await runAgent(s.chatId, prompt, bgOpts);
@@ -4956,7 +5922,7 @@ function runTicket(id, opts = {}) {
     '\nExecute a tarefa com autonomia. Ao terminar, apresente um resumo objetivo do que foi feito e do resultado. Se precisar de intervenção humana, explique claramente o que falta.';
   enqueue(cid, async () => {
     const started = Date.now();
-    const r = await runAgent(cid, prompt, { bot: botId, noSteer: true, displayPrompt: 'Ticket #' + t.id + ': ' + t.title });
+    const r = await runAgent(cid, prompt, { bot: botId, noSteer: true, displayPrompt: 'Ticket #' + t.id + ': ' + t.title, traceSource: 'ticket' });
     const ms = r.usage ? r.usage.ms : Date.now() - started;
     recordRun(cid, { prompt: ('Ticket #' + t.id + ': ' + t.title).slice(0, 80), ms, cost: r.usage ? r.usage.cost : 0, error: r.error });
     const cur = tickets.find((x) => x.id === id);
@@ -5939,16 +6905,82 @@ function startTaskSession(b) {
   if (isWeb(parentChatId)) webEmit(parentChatId, { type: 'task', task: taskView(tk) });
   audit({ action: 'task-start', id, parentChatId, bot: botId, title });
   recordPendingJob('task:' + id, 'task', parentChatId, { id, title, prompt: prompt.slice(0, 4000), bot: botId, readOnly: Boolean(b.readOnly) });
+  const parentCtx = activeTraceCtx.get(parentChatId);
+  const taskBotInfo = traceBotInfo(botId, cid);
+  const taskCfg = runConfig(tc, botId);
+  let taskTraceId = '';
+  let taskOwnTrace = false;
+  let taskSpan = null;
+  if (parentCtx) {
+    taskTraceId = parentCtx.traceId;
+    taskSpan = spanStart(taskTraceId, {
+      parentSpanId: parentCtx.spanId,
+      kind: 'task',
+      name: title,
+      label: 'Tarefa: ' + title,
+      chatId: cid,
+      bot: taskBotInfo.id,
+      botName: taskBotInfo.name,
+      provider: taskCfg.provider,
+      model: effectiveModelFor(taskCfg.provider, taskCfg, ''),
+      input: prompt,
+      meta: { taskId: id, parentChatId },
+    });
+  } else {
+    taskOwnTrace = true;
+    const tr = traceStart({
+      chatId: cid,
+      source: 'task',
+      bot: taskBotInfo.id,
+      botName: taskBotInfo.name,
+      provider: taskCfg.provider,
+      model: effectiveModelFor(taskCfg.provider, taskCfg, ''),
+      prompt: title || prompt,
+    });
+    taskTraceId = tr.id;
+    taskSpan = spanStart(taskTraceId, {
+      parentSpanId: null,
+      kind: 'task',
+      name: title,
+      label: 'Tarefa: ' + title,
+      chatId: cid,
+      bot: taskBotInfo.id,
+      botName: taskBotInfo.name,
+      provider: taskCfg.provider,
+      model: effectiveModelFor(taskCfg.provider, taskCfg, ''),
+      input: prompt,
+      meta: { taskId: id, parentChatId },
+    });
+  }
   enqueue(cid, async () => {
     const started = Date.now();
     try {
-      const r = await runAgent(cid, prompt, { bot: botId, noSteer: true, readOnly: Boolean(b.readOnly), displayPrompt: title });
+      const r = await runAgent(cid, prompt, {
+        bot: botId,
+        noSteer: true,
+        readOnly: Boolean(b.readOnly),
+        displayPrompt: title,
+        ...(taskTraceId ? { traceId: taskTraceId, parentSpanId: taskSpan ? taskSpan.id : null } : {}),
+      });
       tk.ms = r.usage ? r.usage.ms : Date.now() - started;
       tk.cost = r.usage ? r.usage.cost : 0;
       tk.doneAt = new Date().toISOString();
       if (r.stopped) { tk.status = 'stopped'; tk.error = 'interrompida pelo usuário'; }
       else if (r.error) { tk.status = 'error'; tk.error = String(r.error).slice(0, 600); }
       else { tk.status = 'done'; tk.result = String(r.text || '').slice(0, 8000); }
+      if (taskSpan) {
+        spanEnd(taskTraceId, taskSpan.id, {
+          status: tk.status,
+          output: tk.result,
+          error: tk.error,
+          ms: tk.ms,
+          cost: tk.cost,
+          usage: normalizeSpanUsage(r),
+        });
+      }
+      if (taskOwnTrace && taskTraceId) {
+        traceEnd(taskTraceId, { status: tk.status, error: tk.error });
+      }
       saveTasks();
       recordRun(cid, { prompt: '[task #' + id + '] ' + title.slice(0, 60), ms: tk.ms, cost: tk.cost, error: tk.error });
       const taskUrl = isWeb(parentChatId) ? '/#/chat/' + String(parentChatId).slice(4) : '/#/board';
@@ -5968,6 +7000,14 @@ function startTaskSession(b) {
         reply(parentChatId, '🧵 *Tarefa paralela concluída — ' + title + '*\n\n' + (tk.error ? 'Erro: ' + tk.error : tk.result), Boolean(tk.error)).catch(() => {});
       }
       notifyPush({ title: 'Tarefa concluída: ' + title, body: cleanPushPreview(tk.error || tk.result, 160), chatId: parentChatId, tag: 'task-' + id, url: taskUrl });
+    } catch (e) {
+      tk.status = 'error';
+      tk.error = String((e && e.message) || e || 'erro na tarefa').slice(0, 600);
+      tk.doneAt = new Date().toISOString();
+      tk.ms = Date.now() - started;
+      if (taskSpan) spanEnd(taskTraceId, taskSpan.id, { status: 'error', error: tk.error, ms: tk.ms });
+      if (taskOwnTrace && taskTraceId) traceEnd(taskTraceId, { status: 'error', error: tk.error });
+      saveTasks();
     } finally {
       finishPendingJob('task:' + id);
     }
@@ -8233,7 +9273,7 @@ async function executeWorkflowFrom(run, startIdx) {
       if (step.type === 'bot') {
         const promptText = renderWorkflowTemplate(step.prompt, run.context);
         const cid = 'wf:' + run.id + ':' + step.id;
-        const r = await runAgent(cid, promptText, { bot: step.bot, noSteer: true });
+        const r = await runAgent(cid, promptText, { bot: step.bot, noSteer: true, traceSource: 'workflow' });
         rec.ms = (r.usage && r.usage.ms) || (Date.now() - t0);
         rec.cost = (r.usage && r.usage.cost) || 0;
         if (r.error) throw new Error(r.error);
@@ -8972,7 +10012,7 @@ async function autoTitleChat(chatId, userText, replyText) {
     let r;
     try {
       r = await Promise.race([
-        runAgent(cid, prompt, { readOnly: true, noSteer: true, noFallback: true, noRouting: true, skipSemantic: true, providerOverride: provider, modelOverride: TITLE_MODELS[provider] || '' }),
+        runAgent(cid, prompt, { readOnly: true, noSteer: true, noFallback: true, noRouting: true, skipSemantic: true, noTrace: true, providerOverride: provider, modelOverride: TITLE_MODELS[provider] || '' }),
         new Promise((resolve) => setTimeout(() => resolve({ error: 'timeout' }), 60000)),
       ]);
     } finally { delete chats[cid]; }
@@ -13103,7 +14143,35 @@ async function handleAdmin(req, res, u, raw) {
       return send(200, actionInbox());
     }
     if (a === 'council' && m === 'POST') {
-      return send(200, await runCouncil(body.prompt || body.question, { providers: body.providers, bot: body.bot }));
+      return send(200, await runCouncil(body.prompt || body.question, { providers: body.providers, bot: body.bot, chatId: body.chatId || '' }));
+    }
+    if (a === 'traces') {
+      if (b === 'events' && !c2 && m === 'GET') {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
+        const write = (ev) => res.write('data: ' + JSON.stringify(ev) + '\n\n');
+        write({ type: 'hello', traces: traceHelloList() });
+        traceListeners.add(write);
+        const ping = setInterval(() => { try { res.write(': ping\n\n'); } catch {} }, 20000);
+        res.on('close', () => { clearInterval(ping); traceListeners.delete(write); });
+        return;
+      }
+      if (!b && m === 'GET') {
+        return send(200, listTraces({
+          limit: u.searchParams.get('limit'),
+          status: u.searchParams.get('status'),
+          bot: u.searchParams.get('bot'),
+          chatId: u.searchParams.get('chatId'),
+          q: u.searchParams.get('q'),
+        }));
+      }
+      if (!b && m === 'DELETE') {
+        return send(200, clearFinishedTraces());
+      }
+      if (b && !c2 && m === 'GET') {
+        const t = traceIndex.get(b);
+        if (!t) return send(404, { error: 'trace não encontrado' });
+        return send(200, traceDetail(t));
+      }
     }
     if (a === 'drafts') {
       if (!b && m === 'GET') return send(200, drafts.slice().reverse());
@@ -13621,6 +14689,10 @@ export {
   estimateDeepSeekCost,
   deepseekEnv,
   sessionKey,
+  extractTraceFiles,
+  toolFileOp,
+  traceSummary,
+  traceDetail,
 };
 
 if (env.BRIDGE_IMPORT_ONLY !== '1') {
@@ -13641,6 +14713,7 @@ server.listen(PORT, () => {
       hangupAllAiCalls('bridge_shutdown');
       stopWaCallsSse();
       try { if (wacalls.child) wacalls.child.kill('SIGTERM'); } catch {}
+      try { flushTracesSave(); } catch {}
       checkpointWal();
       try { if (stateDb) stateDb.close(); } catch {}
       process.exit(0);
