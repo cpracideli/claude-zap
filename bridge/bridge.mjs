@@ -309,7 +309,7 @@ const defEffort = () => settings.claudeEffort || ENV_EFFORT;
 const BOTS_FILE = path.join(DATA_DIR, 'bots.json');
 const BOTS_DIR = path.join(DATA_DIR, 'bots');
 const DEFAULT_BOT = 'default';
-const BOT_FIELDS = ['name', 'emoji', 'avatar', 'color', 'description', 'instructions', 'provider', 'model', 'effort', 'agyModel', 'agyEffort', 'ocModel', 'cpModel', 'olModel', 'dsModel', 'memory', 'approvalMode', 'allowRules', 'blockRules', 'policyEnforce', 'sandboxed'];
+const BOT_FIELDS = ['name', 'emoji', 'avatar', 'color', 'description', 'instructions', 'provider', 'model', 'effort', 'agyModel', 'agyEffort', 'ocModel', 'cpModel', 'olModel', 'dsModel', 'memory', 'approvalMode', 'allowRules', 'blockRules', 'policyEnforce', 'sandboxed', 'autoTier', 'autoProvider'];
 const APPROVAL_MODES = ['ask', 'auto', 'when_asked', 'handoff', 'never'];
 let bots = loadState('bots', BOTS_FILE, {});
 if (!bots[DEFAULT_BOT]) {
@@ -333,9 +333,20 @@ function botSlug(name) {
   while (bots[id]) id = base + '-' + n++;
   return id;
 }
+// Auto-roteamento por bot (tri-estado): '' herda settings.routing, 'on' força ligado, 'off' força desligado.
+function botAutoMode(k, v) {
+  if (v === undefined || v === null || v === '' || v === 'inherit') return '';
+  if (v === true || v === 'on') return 'on';
+  if (v === false || v === 'off') return 'off';
+  throw new Error(k + ' inválido: use "on", "off" ou "" (herdar)');
+}
+const botView = (b) => ({ ...b, autoTier: b.autoTier || '', autoProvider: b.autoProvider || '' });
 function botPatch(b, body, via) {
+  const autoModes = {};
+  for (const k of ['autoTier', 'autoProvider']) if (k in body) autoModes[k] = botAutoMode(k, body[k]);
   for (const k of BOT_FIELDS) {
     if (!(k in body)) continue;
+    if (k in autoModes) { if (autoModes[k]) b[k] = autoModes[k]; else delete b[k]; continue; }
     const v = body[k] === null || body[k] === undefined ? '' : String(body[k]);
     if (k === 'instructions' && v !== (b.instructions || '')) {
       b.history = [...(b.history || []), { at: new Date().toISOString(), instructions: b.instructions || '', via: via || 'panel' }].slice(-20);
@@ -2613,6 +2624,20 @@ function tierPick(provider, tier) {
   return typeof pick === 'string' ? { model: pick } : pick;
 }
 function autoTierOn() { const r = settings.routing || {}; return r.autoTier === true; }
+// Precedência: trava da conversa (c.tierLock/providerLock, checada por quem chama) > bot (autoTier/autoProvider
+// 'on'|'off', ou o legado bot.tierLock/providerLock) > global (settings.routing).
+function autoTierFor(bot) {
+  const m = bot && bot.autoTier;
+  if (m === 'on') return true;
+  if (m === 'off' || (bot && bot.tierLock)) return false;
+  return autoTierOn();
+}
+function autoProviderFor(bot) {
+  const m = bot && bot.autoProvider;
+  if (m === 'on') return true;
+  if (m === 'off' || (bot && bot.providerLock)) return false;
+  return autoProviderOn();
+}
 // /auto [on|off|tier on|off|provider on|off|review auto|always|off|lock|unlock]: liga/desliga o roteamento automático.
 function autoCommand(c, arg) {
   const r = settings.routing = Object.assign({}, settings.routing || {});
@@ -2633,7 +2658,13 @@ function autoCommand(c, arg) {
     '- Provedor automático: ' + (r.autoProvider ? 'ligado' : 'desligado') + '\n' +
     '- Revisão das delegações: ' + (r.delegReview || 'auto') + '\n' +
     '- Esta conversa: ' + (c.tierLock || c.providerLock ? 'fixada (/auto unlock libera)' : 'automática') + '\n' +
+    autoBotLine(botOf(c)) +
     '- Uso dos limites: ' + pr;
+}
+function autoBotLine(b) {
+  if (!b || (!b.autoTier && !b.autoProvider)) return '';
+  const d = (m) => (m === 'on' ? 'ligado' : m === 'off' ? 'desligado' : 'herda global');
+  return '- Bot ' + botLabel(b) + ': tier ' + d(b.autoTier) + ', provedor ' + d(b.autoProvider) + ' (vale ' + (autoTierFor(b) ? 'ligado' : 'desligado') + '/' + (autoProviderFor(b) ? 'ligado' : 'desligado') + ')\n';
 }
 // Estado ao vivo do roteamento para o painel (só cache; nunca bloqueia): pressão 0..100 e execuções em andamento por provedor.
 function routingStatusView() {
@@ -2833,7 +2864,7 @@ async function runAgent(chatId, prompt, opts, onActivity, onEvent) {
   // Auto-tier: escolhe o menor modelo compatível com a complexidade (opts.tier explícito vence a heurística).
   // Não mexe quando o modelo foi forçado (modelOverride) ou quando a conversa fixou o modelo com tierLock.
   let tier = '';
-  if (!modelOverride && !opts.noRouting && (opts.tier || (autoTierOn() && !c.tierLock && !(cfg.bot && cfg.bot.tierLock)))) {
+  if (!modelOverride && !opts.noRouting && (opts.tier || (autoTierFor(cfg.bot) && !c.tierLock))) {
     tier = TIERS.includes(opts.tier) ? opts.tier : classifyTier(opts.tierText || opts.basePrompt || prompt);
     const pick = tierPick(provider, tier);
     if (pick) {
@@ -4197,15 +4228,16 @@ async function runTurn(chatId, botId, prompt, onActivity, onEvent, onRetry, extr
   const c = chat(chatId);
   const id = botId || botOf(c).id;
   const own = id === botOf(c).id;
-  let prov = runConfig(c, own ? undefined : id).provider;
+  const turnCfg = runConfig(c, own ? undefined : id);
+  let prov = turnCfg.provider;
   // Auto-provider (liga/desliga em settings.routing.autoProvider; /auto no chat). Escolhido ANTES do planHandoff para
   // que a sessão retomada seja do provedor certo (troca de provedor recebe o resumo do transcript).
-  if (autoProviderOn() && !c.providerLock && !(extra && extra.providerOverride) && !String(prompt || '').startsWith('[Conversa em grupo:')) {
+  if (autoProviderFor(turnCfg.bot) && !c.providerLock && !(extra && extra.providerOverride) && !String(prompt || '').startsWith('[Conversa em grupo:')) {
     const tier = (extra && TIERS.includes(extra.tier)) ? extra.tier : classifyTier((extra && extra.tierText) || (extra && extra.displayPrompt) || prompt);
     const pick = pickProvider(tier, prov, c.lastProvider);
     if (pick.provider !== prov) audit({ action: 'auto-provider', chatId, tier, from: prov, to: pick.provider, reason: pick.reason });
     prov = pick.provider;
-    extra = { ...(extra || {}), providerOverride: prov, ...(autoTierOn() || (extra && extra.tier) ? { tier } : {}), autoProviderReason: pick.reason };
+    extra = { ...(extra || {}), providerOverride: prov, ...((autoTierFor(turnCfg.bot) && !c.tierLock) || (extra && extra.tier) ? { tier } : {}), autoProviderReason: pick.reason };
   }
   const store = own ? c : ((c.botSessions = c.botSessions || {})[id] = c.botSessions[id] || {});
   // Sessions of openai_compat used to share "session" with Claude: move them to their own key.
@@ -4329,7 +4361,8 @@ function startAsk(targetId, body) {
   const caller = bots[callerBot] || {};
   // Tier da delegação: explícito no corpo (o coordenador decide) ou pela heurística. Com tier ativo o especialista
   // NÃO herda o modelo/esforço de quem pediu (antes um Opus coordenador fazia todo especialista rodar em Opus).
-  const tier = TIERS.includes(body.tier) ? body.tier : (autoTierOn() ? classifyTier(question) : '');
+  // Bot com autoTier 'off' fixa o próprio modelo: sem heurística (tier explícito do chamador ainda vale).
+  const tier = TIERS.includes(body.tier) ? body.tier : (autoTierFor(target) ? classifyTier(question) : '');
   const inheritKeys = tier ? ['provider'] : ['provider', 'model', 'effort', 'agyModel', 'agyEffort', 'dsModel'];
   for (const k of ['provider', 'model', 'effort', 'agyModel', 'agyEffort', 'dsModel']) {
     if (!inheritKeys.includes(k)) { if (!target[k]) delete dc[k]; continue; }
@@ -14068,14 +14101,14 @@ async function handleAdmin(req, res, u, raw) {
         return send(200, resAv);
       }
       if (!b && m === 'GET') {
-        return send(200, Object.values(bots).map((x) => ({ ...x, isDefault: x.id === DEFAULT_BOT,
+        return send(200, Object.values(bots).map((x) => ({ ...botView(x), isDefault: x.id === DEFAULT_BOT,
           avatarGenerating: avatarGenInFlight.has(x.id),
           chats: Object.values(chats).filter((c) => botOf(c).id === x.id).length,
           routines: schedules.filter((r) => (r.bot || botOf(chats[r.chatId]).id) === x.id).length,
           skills: Object.values(skills).filter((s) => s.bot === x.id).length,
           memorySize: readBotMemory(x.id).length })));
       }
-      if (!b && m === 'POST') return send(200, createBot(body));
+      if (!b && m === 'POST') return send(200, botView(createBot(body)));
       const bt = bots[b];
       if (!bt) return send(404, { error: 'bot não encontrado' });
       if (c2 === 'generate-avatar' && m === 'POST') {
@@ -14107,7 +14140,8 @@ async function handleAdmin(req, res, u, raw) {
         return send(200, { ...resAv, bot: bt });
       }
       if (c2 === 'export' && m === 'GET') return send(200, exportBotRecipe(bt.id));
-      if (!c2 && m === 'PATCH') { botPatch(bt, body, 'panel'); saveBots(); audit({ action: 'bot-update', id: bt.id, via: 'panel' }); return send(200, bt); }
+      if (!c2 && m === 'GET') return send(200, botView(bt));
+      if (!c2 && m === 'PATCH') { botPatch(bt, body, 'panel'); saveBots(); audit({ action: 'bot-update', id: bt.id, via: 'panel' }); return send(200, botView(bt)); }
       if (!c2 && m === 'DELETE') {
         if (bt.id === DEFAULT_BOT) throw new Error('o bot padrão não pode ser apagado');
         delete bots[bt.id]; saveBots();
@@ -14689,15 +14723,15 @@ const server = http.createServer((req, res) => {
       try {
         const id = u.pathname.split('/')[2];
         let out;
-        if (!id && req.method === 'GET') out = Object.values(bots).map((x) => ({ id: x.id, name: x.name, emoji: x.emoji, description: x.description || '', instructions: x.instructions || '' }));
-        else if (id && req.method === 'GET' && bots[id]) out = bots[id];
+        if (!id && req.method === 'GET') out = Object.values(bots).map((x) => ({ id: x.id, name: x.name, emoji: x.emoji, description: x.description || '', instructions: x.instructions || '', autoTier: x.autoTier || '', autoProvider: x.autoProvider || '' }));
+        else if (id && req.method === 'GET' && bots[id]) out = botView(bots[id]);
         else if (id && req.method === 'PATCH' && bots[id]) {
           const body = JSON.parse(raw.toString('utf8') || '{}');
           const allowed = {};
           for (const k of ['instructions', 'description', 'emoji', 'avatar']) if (k in body) allowed[k] = body[k];
           botPatch(bots[id], allowed, 'agent'); saveBots();
           audit({ action: 'bot-update', id, via: 'agent' });
-          out = bots[id];
+          out = botView(bots[id]);
         } else throw new Error('bot não encontrado ou método não suportado');
         res.writeHead(200, { 'Content-Type': 'application/json' });
         return res.end(JSON.stringify(out, null, 2));

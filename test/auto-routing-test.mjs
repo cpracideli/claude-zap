@@ -111,6 +111,60 @@ try {
     const rs = st2.body.routingStatus;
     check('settings.routingStatus has provider pressure', rs && rs.providers && rs.providers.claude && typeof rs.providers.claude.pressure === 'number' && typeof rs.providers.claude.active === 'number' && typeof rs.autoTier === 'boolean', rs);
   }
+  // override por bot (autoTier/autoProvider tri-estado). Aqui o global está ligado.
+  {
+    let r = await api('GET', '/bots/dev');
+    check('bot GET exposes autoTier/autoProvider (inherit = "")', r.status === 200 && r.body.autoTier === '' && r.body.autoProvider === '', r.body);
+    const lst = (await api('GET', '/bots')).body.find((x) => x.id === 'dev');
+    check('bot list exposes autoTier/autoProvider', lst && lst.autoTier === '' && lst.autoProvider === '', lst);
+    r = await api('PATCH', '/bots/dev', { autoTier: 'talvez' });
+    check('PATCH rejects invalid autoTier (400)', r.status === 400 && /autoTier/.test(r.body.error), r);
+    r = await api('PATCH', '/bots/dev', { autoProvider: 1 });
+    check('PATCH rejects invalid autoProvider (400)', r.status === 400, r);
+    r = await api('PATCH', '/bots/dev', { autoTier: false, autoProvider: 'off' });
+    check('PATCH accepts false/"off" -> "off"', r.status === 200 && r.body.autoTier === 'off' && r.body.autoProvider === 'off', r.body);
+    r = await api('PATCH', '/bots/dev', { model: 'opus' });
+    // global on + bot off: delegação sem heurística mantém o modelo do bot
+    d = await ask('dev', { from: c.id, question: 'que horas são?', review: false });
+    check('deleg: bot autoTier=off keeps bot model despite global on', d.status === 'done' && d.answer.includes('mod=opus') && !d.tier, d);
+    d = await ask('dev', { from: c.id, question: 'que horas são?', tier: 'light', review: false });
+    check('deleg: explicit tier still wins over bot off', d.status === 'done' && d.answer.includes('mod=haiku'), d);
+    // turno: conversa com o bot dev (global on, bot off) -> modelo fixo
+    const c2 = await newChat({ bot: 'dev' });
+    await api('PATCH', '/chats/' + c2.id, { bot: 'dev' });
+    await say(c2.id, 'oi tudo bem?');
+    let rr = await replies(c2.id, 1);
+    check('turn: bot autoTier=off keeps bot model despite global on', rr && rr[0].text.includes('mod=opus'), rr && rr[0].text);
+    await say(c2.id, '/auto');
+    rr = await replies(c2.id, 2);
+    check('/auto shows bot override', rr && /Bot .*Dev: tier desligado, provedor desligado/.test(rr[1].text), rr && rr[1].text);
+    // global off + bot on
+    await api('PUT', '/settings', { routing: { ...(await api('GET', '/settings')).body.routing, autoTier: false, autoProvider: false } });
+    r = await api('PATCH', '/bots/dev', { autoTier: 'on', autoProvider: true });
+    check('PATCH accepts "on"/true -> "on"', r.status === 200 && r.body.autoTier === 'on' && r.body.autoProvider === 'on', r.body);
+    await say(c2.id, 'que horas são em Tóquio?');
+    rr = await replies(c2.id, 3);
+    check('turn: bot autoTier=on routes despite global off', rr && rr[2].text.includes('mod=haiku'), rr && rr[2].text);
+    d = await ask('dev', { from: c.id, question: 'que horas são?', review: false });
+    check('deleg: bot autoTier=on routes despite global off', d.status === 'done' && d.answer.includes('mod=haiku') && d.tier === 'light', d);
+    // conversa travada vence o bot
+    await api('PATCH', '/chats/' + c2.id, { tierLock: true });
+    await say(c2.id, 'que horas são?');
+    rr = await replies(c2.id, 4);
+    check('turn: chat tierLock beats bot on', rr && rr[3].text.includes('mod=opus'), rr && rr[3].text);
+    await api('PATCH', '/chats/' + c2.id, { tierLock: false });
+    // herdar: "" / null / "inherit" removem o override
+    r = await api('PATCH', '/bots/dev', { autoTier: 'inherit', autoProvider: null });
+    check('PATCH inherit/null -> ""', r.status === 200 && r.body.autoTier === '' && r.body.autoProvider === '', r.body);
+    await say(c2.id, 'que horas são?');
+    rr = await replies(c2.id, 5);
+    check('turn: inherit follows global off', rr && rr[4].text.includes('mod=opus'), rr && rr[4].text);
+    r = await api('POST', '/bots', { name: 'Fixo', autoTier: 'off' });
+    check('POST /bots accepts autoTier', r.status === 200 && r.body.autoTier === 'off' && r.body.autoProvider === '', r.body);
+    r = await api('POST', '/bots', { name: 'Ruim', autoProvider: 'x' });
+    check('POST /bots rejects invalid autoProvider', r.status === 400, r);
+    await api('PUT', '/settings', { routing: { ...(await api('GET', '/settings')).body.routing, autoTier: true, autoProvider: true } });
+  }
   // off
   await say(c.id, '/auto off');
   rep = await replies(c.id, 9);
