@@ -132,12 +132,34 @@ try {
   const err = await until(() => sent.find((m) => /Erro ao executar OpenCode/.test(m.text)));
   check('OpenCode error is reported to the user', Boolean(err), sent.map((m) => m.text).slice(-1));
 
-  // 8) usage is logged under the opencode provider + opencode.db history + rate-limit detection
+  // 8) usage is logged under the opencode provider + opencode.db history + per-model rate-limit detection
   const usage = await api('GET', '/usage?days=14');
   check('usage endpoint responds', usage.status === 200, usage.status);
   check('usage log file records opencode runs', fs.existsSync(path.join(tmp, '.bridge', 'usage.jsonl')) ? fs.readFileSync(path.join(tmp, '.bridge', 'usage.jsonl'), 'utf8').includes('"provider":"opencode"') : false);
   check('usage contract includes opencode in provider map with cacheRead and DB history', Boolean(usage.body.providers && usage.body.providers.opencode && usage.body.providers.opencode.runs >= 2 && usage.body.providers.opencode.cacheRead >= 400 && usage.body.providers.opencode.tokens >= 290), usage.body.providers && usage.body.providers.opencode);
-  check('usage detects opencode rate limit after FreeUsageLimitError', Boolean(usage.body.opencode && usage.body.opencode.rateLimited === true && usage.body.opencode.error && usage.body.opencode.month && usage.body.opencode.month.tokens >= 290), usage.body.opencode);
+  check('usage isolates non-default model rate limit (partialRateLimited=true, default healthy)', Boolean(
+    usage.body.opencode
+    && usage.body.opencode.rateLimited === false
+    && usage.body.opencode.partialRateLimited === true
+    && Array.isArray(usage.body.opencode.limitedModels) && usage.body.opencode.limitedModels.includes('big-pickle')
+    && usage.body.opencode.models && usage.body.opencode.models['big-pickle']?.rateLimited === true
+    && usage.body.opencode.models['nemotron-3.5-lightning-free']?.rateLimited === false
+    && usage.body.opencode.month && usage.body.opencode.month.tokens >= 290
+  ), usage.body.opencode);
+  // Switch back to default model and trigger FreeUsageLimitError -> provider-level rateLimited=true
+  await wa('/model default');
+  await until(() => sent.find((m) => /Modelo OpenCode desta conversa: padrão/.test(m.text)));
+  await wa('FAILME default');
+  await until(() => sent.filter((m) => /Erro ao executar OpenCode/.test(m.text)).length >= 2);
+  const usage2 = await api('GET', '/usage?days=14');
+  check('usage detects opencode rate limit after FreeUsageLimitError on default model', Boolean(
+    usage2.body.opencode
+    && usage2.body.opencode.rateLimited === true
+    && usage2.body.opencode.error
+    && usage2.body.opencode.limitHitAt
+    && usage2.body.opencode.estimate && usage2.body.opencode.estimate.windowHours === 24 && usage2.body.opencode.estimate.percent === 100
+    && Array.isArray(usage2.body.opencode.limits) && usage2.body.opencode.limits.some((l) => l.label === 'nemotron-3.5-lightning-free' && l.percent === 100)
+  ), usage2.body.opencode);
   const yest = usage.body.days && usage.body.days.at(-2);
   check('usage includes yesterday opencode data from opencode.db', Boolean(yest && yest.opencode && yest.opencode.tokens >= 290 && yest.providers && yest.providers.opencode && yest.providers.opencode.cacheRead >= 400), yest);
   check('usage history includes providers map', usage.body.days.every((day) => day.providers && typeof day.providers === 'object'), usage.body.days.at(-1));
