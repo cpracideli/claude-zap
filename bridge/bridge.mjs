@@ -2813,7 +2813,7 @@ function autoProviderOn() { const r = settings.routing || {}; return r.autoProvi
 // Auto-provider: por tier, uma lista de provedores do mais barato ao mais caro. Pula o que não está instalado/logado,
 // o que está perto do limite de uso (janela 5h/semanal) e o que já tem execuções demais rodando agora.
 const TIER_PROVIDERS_DEFAULT = {
-  light: ['opencode', 'antigravity', 'claude'],
+  light: ['antigravity', 'claude', 'copilot'],
   standard: ['antigravity', 'claude', 'copilot'],
   heavy: ['claude', 'antigravity'],
 };
