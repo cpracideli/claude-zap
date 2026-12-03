@@ -493,6 +493,14 @@ test('Gemini Live voice bridge end-to-end', async (t) => {
     assert.ok(sysText.includes('contexto anterior importante'), 'systemInstruction must include recent chat messages');
     assert.ok(sysText.includes('ask_agent'), 'systemInstruction must describe ask_agent');
     assert.equal(setupMsg.setup.tools[0].functionDeclarations[0].name, 'ask_agent');
+    // Afinação de latência: VAD com fim de fala agressivo, thinking mínimo e ask_agent não bloqueante
+    assert.deepEqual(setupMsg.setup.realtimeInputConfig, {
+      automaticActivityDetection: { disabled: false, endOfSpeechSensitivity: 'END_SENSITIVITY_HIGH', prefixPaddingMs: 100, silenceDurationMs: 400 },
+    });
+    assert.deepEqual(setupMsg.setup.generationConfig.thinkingConfig, { thinkingBudget: 0 });
+    assert.equal(setupMsg.setup.tools[0].functionDeclarations[0].behavior, 'NON_BLOCKING');
+    assert.ok(sysText.length < 3000, 'voice system prompt must stay lean, got ' + sysText.length);
+    assert.ok(/Responda você mesmo/.test(sysText), 'prompt must tell the model to answer directly when no tool is needed');
 
     // JSON ping -> pong
     client.sendText({ type: 'ping' });
@@ -566,6 +574,10 @@ test('Gemini Live voice bridge end-to-end', async (t) => {
     assert.equal(finalAsst.json.delta, false);
     const turnDone = await client.waitFor((f) => f.opcode === 1 && f.json?.type === 'turn_complete');
     assert.ok(turnDone);
+    assert.equal(turnDone.json.latency.trigger, 'speech');
+    assert.equal(typeof turnDone.json.latency.firstAudioMs, 'number');
+    assert.ok(turnDone.json.latency.firstAudioMs >= 0);
+    assert.equal(typeof turnDone.json.latency.turnMs, 'number');
 
     // Check delta chunks were emitted too
     assert.ok(client.frames.some((f) => f.json?.type === 'transcript' && f.json.role === 'user' && f.json.delta === true && f.json.text === 'Oi, '));
@@ -612,13 +624,61 @@ test('Gemini Live voice bridge end-to-end', async (t) => {
       'unexpected tool result: ' + JSON.stringify(toolResp.toolResponse.functionResponses[0].response)
     );
 
+    assert.equal(toolResp.toolResponse.functionResponses[0].response.scheduling, 'WHEN_IDLE');
     const toolDone = await client.waitFor((f) => f.opcode === 1 && f.json?.type === 'tool' && f.json.status === 'done');
     assert.equal(toolDone.json.name, 'ask_agent');
+    assert.equal(typeof toolDone.json.ms, 'number');
+
+    // O ask_agent roda numa fila/sessão própria (voice:...), não na fila do chat principal
+    const auditLines = fs.readFileSync(path.join(tmp, '.bridge', 'audit.log'), 'utf8').trim().split('\n').map((l) => { try { return JSON.parse(l); } catch { return {}; } });
+    const toolAudit = auditLines.filter((a) => a.action === 'voice-live-tool').pop();
+    assert.ok(toolAudit && String(toolAudit.execChatId || '').startsWith('voice:'), 'ask_agent must run in isolated voice session: ' + JSON.stringify(toolAudit));
+
+    // Próximo turno disparado pelo resultado da ferramenta mede latência e lista o ask_agent
+    upstreamConn.sendJson({ serverContent: { modelTurn: { parts: [{ inlineData: { mimeType: 'audio/pcm;rate=24000', data: pcmOut.toString('base64') } }] } } });
+    upstreamConn.sendJson({ serverContent: { turnComplete: true } });
+    const toolTurn = await client.waitFor((f) => f.opcode === 1 && f.json?.type === 'turn_complete' && f.json.latency?.tools);
+    assert.equal(toolTurn.json.latency.trigger, 'tool');
+    assert.equal(toolTurn.json.latency.tools[0].ok, true);
+    assert.equal(typeof toolTurn.json.latency.tools[0].ms, 'number');
 
     client.close(1000);
     sseReq.destroy();
     await wait(120);
     assert.equal(upstreamConn.closed, true, 'closing client must close upstream Gemini WS cleanly');
+
+    // Trace da ligação com spans de turno (latência) e da ferramenta
+    const tr = await api('GET', '/traces?limit=50');
+    const voiceTr = (tr.body.traces || tr.body.items || []).find((x) => x.source === 'voice');
+    assert.ok(voiceTr, 'voice call trace: ' + JSON.stringify(tr.body).slice(0, 300));
+    const full = await api('GET', '/traces/' + voiceTr.id);
+    const spans = (full.body.trace || full.body).spans || [];
+    assert.ok(spans.some((sp) => sp.kind === 'voice_turn' && typeof sp.meta.firstAudioMs === 'number'));
+    assert.ok(spans.some((sp) => sp.kind === 'tool' && sp.name === 'ask_agent' && sp.status === 'done'));
+  });
+
+  await t.test('4b. Setup rejected by thinkingConfig/NON_BLOCKING retries same model without them', async () => {
+    let attempt = 0;
+    const setups = [];
+    mockGemini.onConnection((conn) => {
+      attempt += 1;
+      const myAttempt = attempt;
+      conn.waitForMsg((m) => Boolean(m.setup)).then((m) => {
+        setups.push(m.setup);
+        if (myAttempt === 1) conn.close(1007, 'Invalid JSON payload received. Unknown name "thinkingConfig"');
+        else conn.sendJson({ setupComplete: {} });
+      });
+    });
+    const client = await connectRawWs({ port: freePort, pathAndQuery: '/admin/voice/ws', headers: { Authorization: 'Bearer ' + TOKEN } });
+    const ready = await client.waitFor((f) => f.opcode === 1 && f.json?.type === 'ready');
+    assert.equal(ready.json.model, 'models/gemini-3.8-live');
+    assert.equal(setups.length, 2);
+    assert.ok(setups[0].generationConfig.thinkingConfig);
+    assert.equal(setups[1].generationConfig.thinkingConfig, undefined);
+    assert.equal(setups[1].tools[0].functionDeclarations[0].behavior, undefined);
+    assert.ok(setups[1].realtimeInputConfig, 'VAD tuning stays on in compat mode');
+    client.close(1000);
+    await wait(80);
   });
 
   await t.test('4. Fallback model when primary model fails during setup', async () => {

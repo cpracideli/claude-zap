@@ -2303,6 +2303,7 @@ function traceSourceFor(chatId, explicitSource) {
   if (id.startsWith('wf:')) return 'workflow';
   if (id.startsWith('ticket:')) return 'ticket';
   if (id.startsWith('call:')) return 'call';
+  if (id.startsWith('voice:')) return 'voice';
   if (id.startsWith('sched:')) return 'schedule';
   return 'whatsapp';
 }
@@ -9004,6 +9005,40 @@ const GEMINI_LIVE_PING_MS = Math.max(500, Number(env.GEMINI_LIVE_PING_MS || 2500
 const GEMINI_LIVE_RECONNECT_BASE_MS = Math.max(50, Number(env.GEMINI_LIVE_RECONNECT_BASE_MS || 600));
 const GEMINI_LIVE_TOOL_TIMEOUT_MS = Math.max(1000, Number(env.GEMINI_LIVE_TOOL_TIMEOUT_MS || 90000));
 const GEMINI_LIVE_MAX_RECONNECTS = 3;
+// Latência da ligação (painel): fim de fala mais agressivo (VAD do Gemini), thinking mínimo e ask_agent não bloqueante.
+const envMs = (v, def, min, max) => {
+  const n = Number(String(v === undefined ? '' : v).trim() || def);
+  return Number.isFinite(n) ? Math.min(max, Math.max(min, Math.round(n))) : def;
+};
+const GEMINI_LIVE_SILENCE_MS = envMs(env.GEMINI_LIVE_SILENCE_MS, 400, 100, 5000);
+const GEMINI_LIVE_PREFIX_MS = envMs(env.GEMINI_LIVE_PREFIX_MS, 100, 0, 2000);
+const GEMINI_LIVE_END_SENSITIVITY = /^END_SENSITIVITY_(HIGH|LOW)(?![\s\S])/.test(String(env.GEMINI_LIVE_END_SENSITIVITY || '').trim())
+  ? String(env.GEMINI_LIVE_END_SENSITIVITY).trim() : 'END_SENSITIVITY_HIGH';
+// GEMINI_LIVE_THINKING_BUDGET: número de tokens (0 = sem thinking, -1 = dinâmico); "off"/"none" = não envia thinkingConfig.
+const GEMINI_LIVE_THINKING_BUDGET = (() => {
+  const raw = String(env.GEMINI_LIVE_THINKING_BUDGET === undefined ? '0' : env.GEMINI_LIVE_THINKING_BUDGET).trim().toLowerCase();
+  if (!raw || raw === 'off' || raw === 'none' || raw === 'false') return null;
+  const n = Number(raw);
+  return Number.isFinite(n) ? Math.max(-1, Math.round(n)) : 0;
+})();
+const GEMINI_LIVE_NON_BLOCKING = !/^(0|off|false|no)(?![\s\S])/i.test(String(env.GEMINI_LIVE_NON_BLOCKING || '').trim());
+function geminiLiveRealtimeInputConfig() {
+  return {
+    automaticActivityDetection: {
+      disabled: false,
+      endOfSpeechSensitivity: GEMINI_LIVE_END_SENSITIVITY,
+      prefixPaddingMs: GEMINI_LIVE_PREFIX_MS,
+      silenceDurationMs: GEMINI_LIVE_SILENCE_MS,
+    },
+  };
+}
+function geminiLiveThinkingConfig() {
+  return GEMINI_LIVE_THINKING_BUDGET === null ? null : { thinkingBudget: GEMINI_LIVE_THINKING_BUDGET };
+}
+// Falha de setup que parece campo/valor não suportado (1007 = payload inválido): vale tentar sem os campos de afinação.
+function geminiLiveSetupRejected(code, reason) {
+  return code === 1007 || /thinking|behavior|scheduling|activity_?detection|realtime_?input_?config|unknown name|invalid (json|argument|value)/i.test(String(reason || ''));
+}
 const voiceLiveModelCache = { keyHash: '', model: '', at: 0 };
 const voiceAsks = new Map();
 
@@ -9346,61 +9381,106 @@ function voiceLiveStatus() {
   };
 }
 
-function buildVoiceLiveSystemPrompt(chatId, bot, lang) {
+// Histórico recente (web ou WhatsApp) normalizado para {role, bot, text}.
+function voiceRecentHistory(chatId, limit) {
+  if (!chatId) return [];
+  const rawList = isWeb(chatId)
+    ? webHistory(chatId).map((m) => ({ role: m.role, bot: m.bot, text: m.text || m.transcript || '' }))
+    : ((chats[chatId] && chats[chatId].recent) || []);
+  return rawList.filter((m) => (m.role === 'user' || m.role === 'assistant') && String(m.text || '').trim()).slice(-limit);
+}
+
+const VOICE_PROMPT_INSTR_MAX = Math.max(0, Number(env.GEMINI_LIVE_PROMPT_INSTR_MAX || 1800));
+const VOICE_PROMPT_MEMORY_MAX = Math.max(0, Number(env.GEMINI_LIVE_PROMPT_MEMORY_MAX || 600));
+const VOICE_PROMPT_HISTORY = Math.max(0, Number(env.GEMINI_LIVE_PROMPT_HISTORY || 6));
+
+// Prompt enxuto: menos tokens no setup = primeira resposta mais rápida. O agente completo (ask_agent) tem o contexto todo.
+function buildVoiceLiveSystemPrompt(chatId, bot, lang, opts = {}) {
   const b = bot || bots[DEFAULT_BOT] || { id: DEFAULT_BOT, name: 'Agent', description: '', instructions: '' };
   const targetLang = String(lang || 'pt-BR').trim() || 'pt-BR';
   const nowStr = new Date().toLocaleString('pt-BR', { timeZone: TZ });
+  const nonBlocking = opts.nonBlocking !== undefined ? Boolean(opts.nonBlocking) : GEMINI_LIVE_NON_BLOCKING;
   const lines = [
-    'Você está em uma LIGAÇÃO DE VOZ EM TEMPO REAL (áudio bidirecional) com o usuário pelo painel Agent Control.',
-    'Identidade atual: bot "' + b.name + '" (id: ' + b.id + ').' + (b.description ? ' Descrição: ' + b.description : ''),
-    'Fuso horário do usuário: ' + TZ + '. Data/hora atual: ' + nowStr + '.',
-    'Idioma principal: ' + targetLang + '. Fale de forma natural, calorosa, direta e concisa, como em uma conversa telefônica real.',
-    'Regras de estilo falado: evite listas longas, asteriscos, markdown, URLs completas ou códigos ditados; resuma informações técnicas em frases curtas e claras. Se o usuário interromper, pare imediatamente e responda ao que ele acabou de dizer.',
-    'FERRAMENTA ask_agent: você tem acesso à ferramenta ask_agent, que aciona o agente completo da ponte com acesso real a WhatsApp, e-mail, memória, arquivos, código, Coolify, GitHub, agenda, controle do iPhone (IOS_Action) e outros bots especialistas.',
-    'Use ask_agent SEMPRE que o usuário pedir uma ação real (enviar mensagem, consultar e-mail, checar servidor, editar arquivo, criar lembrete, consultar memória/agenda, pesquisar dados externos ou locais). Não invente dados nem diga que não tem acesso: chame ask_agent com uma instrução clara e autossuficiente e, quando voltar, explique o resultado de forma natural em voz alta.',
+    'LIGAÇÃO DE VOZ em tempo real com o usuário (painel Agent Control). Você é o bot "' + b.name + '" (id ' + b.id + ').' + (b.description ? ' ' + String(b.description).slice(0, 160) : ''),
+    'Agora: ' + nowStr + ' (' + TZ + '). Idioma: ' + targetLang + '.',
+    'Estilo: fale como ao telefone, natural e curto (1 a 3 frases). Responda direto, sem preâmbulo. Nada de listas, markdown, URLs ou código ditado. Se for interrompido, pare e responda ao que ouviu.',
+    'Responda você mesmo (sem ferramenta) a conversa, opiniões, explicações e conhecimento geral. Use ask_agent só para dados reais ou ações: mensagens, e-mail, agenda, memória, arquivos, código, servidores/Coolify, GitHub, iPhone, outros bots. Nunca invente esses dados nem diga que não tem acesso.',
+    nonBlocking
+      ? 'Ao chamar ask_agent, avise em poucas palavras ("vou verificar") e continue disponível; quando o resultado chegar, conte o essencial em uma ou duas frases.'
+      : 'Ao chamar ask_agent, avise em poucas palavras ("só um instante") e, quando voltar, conte o essencial em uma ou duas frases.',
+    'O pedido para ask_agent deve ser autossuficiente (inclua nomes, datas e o que o usuário quer).',
   ];
   const others = Object.values(bots).filter((x) => x.id !== b.id);
-  if (others.length) {
-    lines.push('Bots especialistas disponíveis para o parâmetro opcional "bot" de ask_agent: ' +
-      others.map((x) => x.id + ' (' + x.name + (x.description ? ': ' + x.description.slice(0, 80) : '') + ')').join('; ') + '.');
+  if (others.length) lines.push('Bots para o parâmetro "bot" de ask_agent (opcional): ' + others.map((x) => x.id).join(', ') + '.');
+  if (b.instructions && VOICE_PROMPT_INSTR_MAX) {
+    const instr = String(b.instructions).replace(/\n{3,}/g, '\n\n').trim();
+    lines.push('Instruções do bot (resumo; adapte para fala):\n' + instr.slice(0, VOICE_PROMPT_INSTR_MAX) + (instr.length > VOICE_PROMPT_INSTR_MAX ? ' [...]' : ''));
   }
-  if (b.instructions) {
-    lines.push('Instruções específicas deste bot (adapte para fala natural):\n' + String(b.instructions).slice(0, 4000));
-  }
-  if (b.memory === 'own') {
+  if (b.memory === 'own' && VOICE_PROMPT_MEMORY_MAX) {
     const mem = readBotMemory(b.id).trim();
-    if (mem) lines.push('Memória própria deste bot:\n' + mem.slice(0, 2000));
+    if (mem) lines.push('Memória do bot (trecho):\n' + mem.slice(0, VOICE_PROMPT_MEMORY_MAX));
   }
-  if (chatId) {
-    const rawList = isWeb(chatId)
-      ? webHistory(chatId).map((m) => ({ role: m.role, bot: m.bot, text: m.text || m.transcript || '' }))
-      : ((chats[chatId] && chats[chatId].recent) || []);
-    const recent = rawList.filter((m) => String(m.text || '').trim()).slice(-12);
-    if (recent.length) {
-      lines.push('Contexto recente desta conversa (últimas ' + recent.length + ' mensagens):\n' +
-        recent.map((m) => {
-          const speaker = m.role === 'user' ? 'Usuário' : ((m.bot && bots[m.bot] ? bots[m.bot].name : b.name) || 'Assistente');
-          return speaker + ': ' + String(m.text || '').replace(/\s+/g, ' ').trim().slice(0, 500);
-        }).join('\n'));
-    }
+  const recent = VOICE_PROMPT_HISTORY ? voiceRecentHistory(chatId, VOICE_PROMPT_HISTORY) : [];
+  if (recent.length) {
+    lines.push('Conversa recente:\n' + recent.map((m) => {
+      const speaker = m.role === 'user' ? 'Usuário' : ((m.bot && bots[m.bot] ? bots[m.bot].name : b.name) || 'Assistente');
+      return speaker + ': ' + String(m.text || '').replace(/\s+/g, ' ').trim().slice(0, 240);
+    }).join('\n'));
   }
   return lines.join('\n\n');
 }
 
-async function executeVoiceAskAgent(chatId, activeBot, request, targetBotArg) {
+// Sessão própria das ferramentas de uma ligação: fila e sessão do provedor isoladas do chat principal (não disputa a fila
+// nem a sessão do chat), herdando bot/provedor/projeto e as últimas mensagens como contexto de handoff.
+function createVoiceToolSession(originChatId, activeBot) {
+  const id = 'voice:' + crypto.randomBytes(6).toString('hex');
+  const vc = chat(id);
+  const origin = originChatId && chats[originChatId];
+  if (origin) {
+    for (const k of CHAT_CONFIG_KEYS) if (k !== 'bot' && origin[k] !== undefined) vc[k] = origin[k];
+    const recent = voiceRecentHistory(originChatId, 6);
+    if (recent.length) vc.recent = recent.map((m) => ({ role: m.role, bot: m.bot || '', text: String(m.text || '').slice(0, 800), at: new Date().toISOString() }));
+  }
+  if (activeBot && activeBot.id !== DEFAULT_BOT) vc.bot = activeBot.id;
+  vc.title = 'Ferramentas da ligação de voz';
+  vc.voiceOrigin = originChatId || '';
+  let disposed = false;
+  return {
+    chatId: id,
+    originChatId: originChatId || '',
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      // Deixa terminar o que já está na fila (resultado vai para o histórico/trace) e só então remove o chat temporário.
+      (queues.get(id) || Promise.resolve()).finally(() => { delete chats[id]; });
+    },
+  };
+}
+
+async function executeVoiceAskAgent(chatId, activeBot, request, targetBotArg, opts = {}) {
   const reqText = String(request || '').trim();
   if (!reqText) throw new Error('parâmetro "request" vazio');
   const resolvedBot = (targetBotArg && (bots[targetBotArg] || mentionBot(targetBotArg) || findBot(targetBotArg))) || activeBot || bots[DEFAULT_BOT];
-  const ephemeral = !chatId;
-  const execChatId = chatId || ('voice:' + crypto.randomBytes(4).toString('hex'));
+  const session = opts.session || null;
+  const ephemeral = !chatId && !session;
+  const execChatId = session ? session.chatId : (chatId || ('voice:' + crypto.randomBytes(4).toString('hex')));
   if (ephemeral) {
     const vc = chat(execChatId);
     if (resolvedBot && resolvedBot.id !== DEFAULT_BOT) vc.bot = resolvedBot.id;
   } else {
     chat(execChatId);
   }
-  audit({ action: 'voice-live-tool', chatId: chatId || '', bot: resolvedBot ? resolvedBot.id : DEFAULT_BOT, preview: reqText.slice(0, 80) });
+  // Tier leve só quando a heurística classifica o pedido como simples; nos demais casos vale o roteamento normal.
+  const tier = opts.lightTier && classifyTier(reqText) === 'light' ? 'light' : '';
+  audit({ action: 'voice-live-tool', chatId: chatId || '', bot: resolvedBot ? resolvedBot.id : DEFAULT_BOT, preview: reqText.slice(0, 80), ...(session ? { execChatId } : {}), ...(tier ? { tier } : {}) });
   const toolPrompt = '[Chamada de ferramenta durante ligação de voz em tempo real (ask_agent). Execute o pedido usando suas ferramentas se necessário e responda de forma objetiva, completa e direta — sua resposta será resumida em voz alta para o usuário.]\n\n' + reqText;
+  const runExtra = {
+    noSteer: true,
+    displayPrompt: reqText,
+    ...(tier ? { tier, tierText: reqText } : {}),
+    ...(opts.traceId ? { traceId: opts.traceId, parentSpanId: opts.parentSpanId || null } : {}),
+  };
+  const recordChatId = session && session.originChatId && chats[session.originChatId] ? session.originChatId : execChatId;
   let timer = null;
   let timedOut = false;
   try {
@@ -9408,9 +9488,9 @@ async function executeVoiceAskAgent(chatId, activeBot, request, targetBotArg) {
       enqueue(execChatId, async () => {
         try {
           const started = Date.now();
-          const r = await runTurn(execChatId, resolvedBot ? resolvedBot.id : null, toolPrompt, null, null, null, { noSteer: true, displayPrompt: reqText });
+          const r = await runTurn(execChatId, resolvedBot ? resolvedBot.id : null, toolPrompt, null, null, null, runExtra);
           const ms = r.usage ? r.usage.ms : Date.now() - started;
-          recordRun(execChatId, { prompt: ('[voz] ' + reqText).slice(0, 80), ms, cost: r.usage ? r.usage.cost : 0, error: r.stopped ? 'interrompido' : r.error });
+          recordRun(recordChatId, { prompt: ('[voz] ' + reqText).slice(0, 80), ms, cost: r.usage ? r.usage.cost : 0, error: r.stopped ? 'interrompido' : r.error });
           resolve(r);
         } catch (e) {
           reject(e);
@@ -9457,6 +9537,8 @@ function attachVoiceLiveWs(req, socket, head) {
     return socket.destroy();
   }
   const accept = wsAcceptKey(key);
+  // Áudio em blocos pequenos: sem Nagle, cada frame sai na hora (o painel já faz o mesmo no proxy).
+  try { socket.setNoDelay(true); } catch {}
   socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ' + accept + '\r\n\r\n');
 
   const u = new URL(req.url || '/', 'http://local');
@@ -9492,6 +9574,59 @@ function attachVoiceLiveWs(req, socket, head) {
   let pendingAssistantText = '';
   let turnCount = 0;
   const cancelledCalls = new Set();
+  // tuningCompat: o modelo rejeitou thinkingConfig/NON_BLOCKING no setup -> reconecta sem eles (VAD afinado continua).
+  let tuningCompat = false;
+  let nonBlockingActive = false;
+  const toolSession = createVoiceToolSession(resolvedChatId, activeBot);
+  const voiceTrace = traceStart({
+    chatId: resolvedChatId,
+    source: 'voice',
+    bot: activeBot ? activeBot.id : DEFAULT_BOT,
+    provider: 'gemini-live',
+    model: activeModel,
+    prompt: 'Ligação de voz',
+  });
+  // Latência por turno: trigger = último trecho de fala transcrito (aprox. fim da fala), texto enviado ou resultado de
+  // ferramenta; firstAudioMs = trigger -> 1º áudio do modelo. tools = ask_agent concluídos desde o último turno.
+  const lat = { trigger: '', triggerAt: 0, firstAudioAt: 0, firstAudioMs: null, tools: [], samples: [] };
+  const markTrigger = (kind) => {
+    if (lat.firstAudioAt) return; // modelo já está falando neste turno
+    lat.trigger = kind;
+    lat.triggerAt = Date.now();
+  };
+  const markFirstAudio = () => {
+    if (lat.firstAudioAt) return;
+    lat.firstAudioAt = Date.now();
+    if (lat.triggerAt) lat.firstAudioMs = lat.firstAudioAt - lat.triggerAt;
+  };
+  const finishTurnLatency = (status) => {
+    const now = Date.now();
+    const out = {};
+    if (lat.trigger) out.trigger = lat.trigger;
+    if (lat.firstAudioMs !== null) out.firstAudioMs = lat.firstAudioMs;
+    if (lat.triggerAt) out.turnMs = now - lat.triggerAt;
+    if (lat.tools.length) out.tools = lat.tools.splice(0);
+    if (status !== 'complete') out.status = status;
+    lat.trigger = ''; lat.triggerAt = 0; lat.firstAudioAt = 0; lat.firstAudioMs = null;
+    if (!Object.keys(out).length) return null;
+    if (out.firstAudioMs !== undefined) lat.samples.push(out.firstAudioMs);
+    log('voice-live turn', (resolvedChatId || '-'), 'status=' + status, 'trigger=' + (out.trigger || '-'),
+      'firstAudioMs=' + (out.firstAudioMs !== undefined ? out.firstAudioMs : '-'), 'turnMs=' + (out.turnMs !== undefined ? out.turnMs : '-'),
+      out.tools ? 'askAgentMs=' + out.tools.map((x) => x.ms).join(',') : '');
+    if (voiceTrace) {
+      const sp = spanStart(voiceTrace.id, {
+        kind: 'voice_turn',
+        name: 'turno ' + (turnCount + (status === 'complete' ? 0 : 1)),
+        label: 'Turno de voz' + (out.firstAudioMs !== undefined ? ' (1º áudio ' + out.firstAudioMs + ' ms)' : ''),
+        bot: activeBot ? activeBot.id : DEFAULT_BOT,
+        provider: 'gemini-live',
+        model: activeModel,
+        meta: { ...out },
+      });
+      if (sp) spanEnd(voiceTrace.id, sp.id, { status: status === 'complete' ? 'done' : status, ms: out.turnMs !== undefined ? out.turnMs : 0 });
+    }
+    return out;
+  };
 
   const pingTimer = setInterval(() => {
     if (!closed) wsSendPing(socket);
@@ -9561,7 +9696,10 @@ function attachVoiceLiveWs(req, socket, head) {
     }
     if (closeCode) wsSendClose(socket, closeCode, closeReason);
     else { try { socket.end(); } catch {} }
-    audit({ action: 'voice-live-end', chatId: resolvedChatId || '', bot: activeBot ? activeBot.id : DEFAULT_BOT, turns: turnCount });
+    toolSession.dispose();
+    const avgFirstAudioMs = lat.samples.length ? Math.round(lat.samples.reduce((a, b) => a + b, 0) / lat.samples.length) : null;
+    if (voiceTrace) traceEnd(voiceTrace.id, { status: closeCode && closeCode !== 1000 ? 'error' : 'done', error: closeCode && closeCode !== 1000 ? String(closeReason || '') : '', model: activeModel });
+    audit({ action: 'voice-live-end', chatId: resolvedChatId || '', bot: activeBot ? activeBot.id : DEFAULT_BOT, turns: turnCount, model: activeModel, ...(avgFirstAudioMs !== null ? { avgFirstAudioMs, latencySamples: lat.samples.length } : {}) });
   };
 
   const sendUpstreamJson = (obj) => {
@@ -9585,23 +9723,41 @@ function attachVoiceLiveWs(req, socket, head) {
     const targetBotArg = String(args.bot || '').trim();
     flushUserTranscript(true);
     wsSendText(socket, { type: 'tool', name: 'ask_agent', status: 'running', detail: request });
-    executeVoiceAskAgent(resolvedChatId, activeBot, request, targetBotArg).then((result) => {
+    const toolStarted = Date.now();
+    const toolSpan = voiceTrace ? spanStart(voiceTrace.id, {
+      kind: 'tool',
+      name: 'ask_agent',
+      label: 'ask_agent' + (targetBotArg ? ' → ' + targetBotArg : ''),
+      bot: activeBot ? activeBot.id : DEFAULT_BOT,
+      input: request,
+      meta: { nonBlocking: nonBlockingActive },
+    }) : null;
+    const respond = (result) => {
+      const response = nonBlockingActive ? { result, scheduling: 'WHEN_IDLE' } : { result };
+      if (sendUpstreamJson({ toolResponse: { functionResponses: [{ id: callId, name: 'ask_agent', response }] } })) markTrigger('tool');
+    };
+    const finishTool = (ok, text) => {
+      const ms = Date.now() - toolStarted;
+      lat.tools.push({ ms, ok, ...(targetBotArg ? { bot: targetBotArg } : {}) });
+      log('voice-live ask_agent', (resolvedChatId || '-'), ok ? 'ok' : 'erro', 'ms=' + ms);
+      if (toolSpan) spanEnd(voiceTrace.id, toolSpan.id, { status: ok ? 'done' : 'error', ...(ok ? { output: text } : { error: text }), ms });
+      return ms;
+    };
+    executeVoiceAskAgent(resolvedChatId, activeBot, request, targetBotArg, {
+      session: toolSession,
+      lightTier: true,
+      ...(toolSpan ? { traceId: voiceTrace.id, parentSpanId: toolSpan.id } : {}),
+    }).then((result) => {
+      const ms = finishTool(true, result);
       if (closed || cancelledCalls.has(callId)) return;
-      sendUpstreamJson({
-        toolResponse: {
-          functionResponses: [{ id: callId, name: 'ask_agent', response: { result } }],
-        },
-      });
-      wsSendText(socket, { type: 'tool', name: 'ask_agent', status: 'done', detail: request, summary: result.slice(0, 300) });
+      respond(result);
+      wsSendText(socket, { type: 'tool', name: 'ask_agent', status: 'done', detail: request, summary: result.slice(0, 300), ms });
     }).catch((err) => {
-      if (closed || cancelledCalls.has(callId)) return;
       const errMsg = String((err && err.message) || err || 'erro desconhecido');
-      sendUpstreamJson({
-        toolResponse: {
-          functionResponses: [{ id: callId, name: 'ask_agent', response: { result: 'Erro ao executar ask_agent: ' + errMsg } }],
-        },
-      });
-      wsSendText(socket, { type: 'tool', name: 'ask_agent', status: 'error', detail: request, summary: errMsg.slice(0, 300) });
+      const ms = finishTool(false, errMsg);
+      if (closed || cancelledCalls.has(callId)) return;
+      respond('Erro ao executar ask_agent: ' + errMsg);
+      wsSendText(socket, { type: 'tool', name: 'ask_agent', status: 'error', detail: request, summary: errMsg.slice(0, 300), ms });
     });
   };
 
@@ -9649,6 +9805,7 @@ function attachVoiceLiveWs(req, socket, head) {
       if (sc.inputTranscription && typeof sc.inputTranscription.text === 'string' && sc.inputTranscription.text) {
         const chunk = sc.inputTranscription.text;
         pendingUserText += chunk;
+        markTrigger('speech');
         wsSendText(socket, { type: 'transcript', role: 'user', text: chunk, delta: true, final: false });
       }
       if (sc.modelTurn && Array.isArray(sc.modelTurn.parts)) {
@@ -9656,9 +9813,9 @@ function attachVoiceLiveWs(req, socket, head) {
           if (part && part.inlineData && part.inlineData.data) {
             const mime = String(part.inlineData.mimeType || '').toLowerCase();
             if (mime.startsWith('audio/pcm')) {
-              flushUserTranscript(true);
               const pcm = Buffer.from(part.inlineData.data, 'base64');
-              if (pcm.length) wsSendBinary(socket, pcm);
+              if (pcm.length) { markFirstAudio(); wsSendBinary(socket, pcm); }
+              flushUserTranscript(true);
             }
           }
         }
@@ -9671,12 +9828,14 @@ function attachVoiceLiveWs(req, socket, head) {
       }
       if (sc.interrupted) {
         flushTranscripts(true);
-        wsSendText(socket, { type: 'interrupted' });
+        const latency = finishTurnLatency('interrupted');
+        wsSendText(socket, { type: 'interrupted', ...(latency ? { latency } : {}) });
       }
       if (sc.turnComplete) {
         turnCount += 1;
         flushTranscripts(true);
-        wsSendText(socket, { type: 'turn_complete' });
+        const latency = finishTurnLatency('complete');
+        wsSendText(socket, { type: 'turn_complete', ...(latency ? { latency } : {}) });
       }
     }
   };
@@ -9697,15 +9856,19 @@ function attachVoiceLiveWs(req, socket, head) {
 
     ws.addEventListener('open', () => {
       if (closed || upstreamWs !== ws) { try { ws._bridgeIntentionalClose = true; ws.close(); } catch {} return; }
-      const sysText = buildVoiceLiveSystemPrompt(resolvedChatId, activeBot, lang);
+      nonBlockingActive = !tuningCompat && GEMINI_LIVE_NON_BLOCKING;
+      const thinkingConfig = tuningCompat ? null : geminiLiveThinkingConfig();
+      const sysText = buildVoiceLiveSystemPrompt(resolvedChatId, activeBot, lang, { nonBlocking: nonBlockingActive });
       const setupPayload = {
         setup: {
           model: activeModel,
           generationConfig: {
             responseModalities: ['AUDIO'],
             speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: voice } } },
+            ...(thinkingConfig ? { thinkingConfig } : {}),
           },
           systemInstruction: { parts: [{ text: sysText }] },
+          realtimeInputConfig: geminiLiveRealtimeInputConfig(),
           inputAudioTranscription: {},
           outputAudioTranscription: {},
           sessionResumption: resumeHandle ? { handle: resumeHandle } : {},
@@ -9713,6 +9876,7 @@ function attachVoiceLiveWs(req, socket, head) {
           tools: [{
             functionDeclarations: [{
               name: 'ask_agent',
+              ...(nonBlockingActive ? { behavior: 'NON_BLOCKING' } : {}),
               description: 'Aciona o agente completo da ponte com acesso a todas as ferramentas (WhatsApp, e-mail, memória, arquivos, código, Coolify, GitHub, agenda, iPhone IOS_Action, outros bots). Use sempre que precisar executar uma ação real ou consultar dados externos/locais.',
               parameters: {
                 type: 'OBJECT',
@@ -9750,10 +9914,19 @@ function attachVoiceLiveWs(req, socket, head) {
       upstreamWs = null;
       const code = Number((ev && ev.code) || 1006);
       const reason = String((ev && ev.reason) || lastError || ('código ' + code));
+      // Setup rejeitado por campo de afinação (thinkingConfig / NON_BLOCKING): tenta o mesmo modelo sem eles.
+      if (!everSetupDone && !tuningCompat && (GEMINI_LIVE_THINKING_BUDGET !== null || GEMINI_LIVE_NON_BLOCKING) && geminiLiveSetupRejected(code, reason)) {
+        log('voice-live setup rejected on', activeModel, '(' + reason + '), retrying without thinkingConfig/NON_BLOCKING');
+        tuningCompat = true;
+        resumeHandle = '';
+        connectUpstream(false);
+        return;
+      }
       // Fallback model if initial setup failed on primary model
       if (!everSetupDone && !triedFallback && GEMINI_LIVE_FALLBACK_MODEL && activeModel !== GEMINI_LIVE_FALLBACK_MODEL) {
         log('voice-live setup failed on', activeModel, '(' + reason + '), falling back to', GEMINI_LIVE_FALLBACK_MODEL);
         triedFallback = true;
+        tuningCompat = false;
         activeModel = GEMINI_LIVE_FALLBACK_MODEL;
         resumeHandle = '';
         connectUpstream(false);
@@ -9800,6 +9973,8 @@ function attachVoiceLiveWs(req, socket, head) {
         const txt = String(msg.text || '').trim();
         if (!txt || !setupDone) return;
         pendingUserText = pendingUserText ? (pendingUserText + ' ' + txt) : txt;
+        lat.firstAudioAt = 0;
+        markTrigger('text');
         sendUpstreamJson({
           clientContent: {
             turns: [{ role: 'user', parts: [{ text: txt }] }],
