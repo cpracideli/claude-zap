@@ -495,7 +495,7 @@ test('Gemini Live voice bridge end-to-end', async (t) => {
     assert.equal(setupMsg.setup.tools[0].functionDeclarations[0].name, 'ask_agent');
     // Afinação de latência: VAD com fim de fala agressivo, thinking mínimo e ask_agent não bloqueante
     assert.deepEqual(setupMsg.setup.realtimeInputConfig, {
-      automaticActivityDetection: { disabled: false, endOfSpeechSensitivity: 'END_SENSITIVITY_HIGH', prefixPaddingMs: 100, silenceDurationMs: 400 },
+      automaticActivityDetection: { disabled: false, startOfSpeechSensitivity: 'START_SENSITIVITY_LOW', endOfSpeechSensitivity: 'END_SENSITIVITY_HIGH', prefixPaddingMs: 100, silenceDurationMs: 400 },
     });
     assert.deepEqual(setupMsg.setup.generationConfig.thinkingConfig, { thinkingBudget: 0 });
     assert.equal(setupMsg.setup.tools[0].functionDeclarations[0].behavior, 'NON_BLOCKING');

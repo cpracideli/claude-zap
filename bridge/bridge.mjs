@@ -9012,6 +9012,8 @@ const envMs = (v, def, min, max) => {
 };
 const GEMINI_LIVE_SILENCE_MS = envMs(env.GEMINI_LIVE_SILENCE_MS, 400, 100, 5000);
 const GEMINI_LIVE_PREFIX_MS = envMs(env.GEMINI_LIVE_PREFIX_MS, 100, 0, 2000);
+const GEMINI_LIVE_START_SENSITIVITY = /^START_SENSITIVITY_(HIGH|LOW)(?![\s\S])/.test(String(env.GEMINI_LIVE_START_SENSITIVITY || '').trim())
+  ? String(env.GEMINI_LIVE_START_SENSITIVITY).trim() : 'START_SENSITIVITY_LOW';
 const GEMINI_LIVE_END_SENSITIVITY = /^END_SENSITIVITY_(HIGH|LOW)(?![\s\S])/.test(String(env.GEMINI_LIVE_END_SENSITIVITY || '').trim())
   ? String(env.GEMINI_LIVE_END_SENSITIVITY).trim() : 'END_SENSITIVITY_HIGH';
 // GEMINI_LIVE_THINKING_BUDGET: número de tokens (0 = sem thinking, -1 = dinâmico); "off"/"none" = não envia thinkingConfig.
@@ -9026,6 +9028,7 @@ function geminiLiveRealtimeInputConfig() {
   return {
     automaticActivityDetection: {
       disabled: false,
+      startOfSpeechSensitivity: GEMINI_LIVE_START_SENSITIVITY,
       endOfSpeechSensitivity: GEMINI_LIVE_END_SENSITIVITY,
       prefixPaddingMs: GEMINI_LIVE_PREFIX_MS,
       silenceDurationMs: GEMINI_LIVE_SILENCE_MS,
