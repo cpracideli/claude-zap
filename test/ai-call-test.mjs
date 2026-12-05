@@ -35,6 +35,8 @@ fs.mkdirSync(unitTmp, { recursive: true });
 process.env.BRIDGE_IMPORT_ONLY = '1';
 process.env.DATA_DIR = path.join(unitTmp, 'data');
 process.env.CLAUDE_WORKDIR = path.join(unitTmp, 'work');
+process.env.CALL_SUMMARY_API_BASE = 'http://127.0.0.1:9'; // closed port: forces the safe fallback path
+process.env.GEMINI_API_KEY = process.env.GEMINI_API_KEY || 'unit-key';
 const bridgeMod = await import(bridgePath);
 const {
   parsePcmSampleRate,
@@ -42,6 +44,27 @@ const {
   createPcmPacer,
   normalizeCallPhone,
 } = bridgeMod;
+
+test('Unit: post-call summary falls back to heuristic when the LLM fails (ca4843)', async () => {
+  const { summarizeCallAndPublish, heuristicCallSummary, callSummaryView } = bridgeMod;
+  const h = heuristicCallSummary({ peer: '+5511', purpose: 'Confirmar consulta', transcript: [{ role: 'user', text: 'Pode marcar para terça às 10h' }, { role: 'assistant', text: 'Combinado, tchau!' }] });
+  assert.equal(h.engine, 'heuristic');
+  assert.equal(h.title, 'Confirmar consulta');
+  assert.ok(h.keyPoints.some((k) => k.includes('terça')));
+  assert.deepEqual(h.nextSteps, []);
+  const none = await summarizeCallAndPublish({ source: 'wacalls', callId: 'x0', transcript: [] });
+  assert.equal(none, null, 'no transcript -> no summary');
+  const s = await summarizeCallAndPublish({ source: 'wacalls', callId: 'x1', chatId: '', peer: '+5511', peerNumber: '5511', purpose: 'Teste', transcript: [{ role: 'user', text: 'Oi, tudo certo para amanhã' }] });
+  assert.ok(s, 'fallback still stores a summary');
+  assert.equal(s.engine, 'heuristic');
+  assert.ok(s.error);
+  const v = callSummaryView(s);
+  assert.equal(v.card.type, 'call-summary');
+  assert.equal(v.card.fallback, true);
+  assert.equal(v.card.actions.find((a) => a.id === 'followup').disabled, true);
+  const dup = await summarizeCallAndPublish({ source: 'wacalls', callId: 'x1', transcript: [{ role: 'user', text: 'de novo' }] });
+  assert.equal(dup, null, 'same call is summarized only once');
+});
 
 test.after(() => {
   fs.rmSync(unitTmp, { recursive: true, force: true });
@@ -427,6 +450,20 @@ test('Integration: /calls/ai full lifecycle, audio resampling/pacing, barge-in, 
   const fakeClaude = writeFakeClaude(tmp);
   const mockWa = await createMockWaCalls();
   const mockGem = await createMockGemini();
+  // Mock Gemini text API for the post-call summary (ca4843). Answers JSON for generateContent.
+  const summaryHits = [];
+  const summaryServer = http.createServer((req, res) => {
+    let b = '';
+    req.on('data', (d) => (b += d));
+    req.on('end', () => {
+      summaryHits.push({ url: req.url, body: b });
+      if (!req.url.includes(':generateContent')) { res.writeHead(404); return res.end('{}'); }
+      const out = { title: 'Lembrete da reunião das 15h', keyPoints: ['Reunião confirmada às 15h'], decisions: ['Caio vai participar'], nextSteps: [{ text: 'Enviar pauta da reunião', owner: 'Caio', due: 'hoje' }] };
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify(out) }] } }] }));
+    });
+  });
+  const summaryPort = await listenServer(summaryServer);
 
   const freePort = await new Promise((res) => {
     const s = net.createServer();
@@ -461,6 +498,8 @@ test('Integration: /calls/ai full lifecycle, audio resampling/pacing, barge-in, 
       AI_CALL_GREET_DELAY_MS: '20',
       AI_CALL_END_DRAIN_MS: '800',
       AI_CALL_NO_ANSWER_MS: '1500',
+      CALL_SUMMARY_API_BASE: 'http://127.0.0.1:' + summaryPort,
+      CALL_SUMMARY_MODEL: 'mock-flash',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -472,6 +511,7 @@ test('Integration: /calls/ai full lifecycle, audio resampling/pacing, barge-in, 
     bridge.kill('SIGTERM');
     await mockWa.close();
     await mockGem.close();
+    await new Promise((r) => summaryServer.close(() => r()));
     fs.rmSync(tmp, { recursive: true, force: true });
   });
 
@@ -630,6 +670,43 @@ test('Integration: /calls/ai full lifecycle, audio resampling/pacing, barge-in, 
     const saved = hist.body.messages.find((m) => m.meta && m.meta.aiCall === true && m.meta.aiCallId === aiId);
     assert.ok(saved, 'AI call transcript/summary must be persisted in chat history');
     assert.ok(saved.text.includes('reunião às 15h'));
+
+    // ca4843: structured post-call summary card in the originating chat + 1-tap actions
+    let card = null;
+    for (let i = 0; i < 60 && !card; i++) {
+      const h2 = await callApi('GET', `/admin/web/${webShortId}/messages`, null, { Authorization: 'Bearer ' + TOKEN });
+      const m = h2.body.messages.find((x) => x.meta && x.meta.card && x.meta.card.type === 'call-summary' && x.meta.aiCallId === aiId);
+      if (m) card = m.meta.card; else await wait(100);
+    }
+    assert.ok(card, 'call-summary card must be posted in the chat');
+    assert.equal(card.title, 'Lembrete da reunião das 15h');
+    assert.deepEqual(card.keyPoints, ['Reunião confirmada às 15h']);
+    assert.equal(card.nextSteps[0].text, 'Enviar pauta da reunião');
+    assert.equal(card.engine, 'gemini:mock-flash');
+    assert.deepEqual(card.actions.map((a) => a.id), ['ticket', 'draft', 'followup']);
+    assert.ok(summaryHits.some((h) => h.url.includes('mock-flash:generateContent') && h.body.includes('reunião')));
+    const callView = await callApi('GET', `/calls/ai/${aiId}`);
+    assert.equal(callView.body.callSummaryId, card.summaryId);
+    const adm = { Authorization: 'Bearer ' + TOKEN };
+    const tk = await callApi('POST', `/admin/call-summaries/${card.summaryId}/actions/ticket`, {}, adm);
+    assert.equal(tk.status, 200);
+    assert.equal(tk.body.result.type, 'ticket');
+    assert.ok(tk.body.summary.card.done.ticket);
+    const tk2 = await callApi('POST', `/admin/call-summaries/${card.summaryId}/actions/ticket`, {}, adm);
+    assert.equal(tk2.body.alreadyDone, true, 'ticket action is idempotent');
+    assert.equal(tk2.body.result.id, tk.body.result.id);
+    const tickets = await callApi('GET', '/tickets');
+    assert.ok(tickets.body.some((x) => x.id === tk.body.result.id && x.description.includes('Enviar pauta')));
+    const dr = await callApi('POST', `/admin/call-summaries/${card.summaryId}/actions/draft`, {}, adm);
+    assert.equal(dr.status, 200);
+    assert.equal(dr.body.result.type, 'draft');
+    const fu = await callApi('POST', `/admin/call-summaries/${card.summaryId}/actions/followup`, {}, adm);
+    assert.equal(fu.status, 200, JSON.stringify(fu.body));
+    assert.equal(fu.body.result.type, 'schedule');
+    const list = await callApi('GET', `/admin/call-summaries?chatId=${encodeURIComponent(chatId)}`, null, adm);
+    assert.ok(list.body.some((x) => x.id === card.summaryId && x.card.done.draft && x.card.done.followup));
+    const bad = await callApi('POST', `/admin/call-summaries/${card.summaryId}/actions/nope`, {}, adm);
+    assert.equal(bad.status, 400);
   });
 
   await t.test('3. No-answer timeout hangs up and persists "não atendeu"', async () => {

@@ -9577,6 +9577,8 @@ function attachVoiceLiveWs(req, socket, head) {
   let pendingUserText = '';
   let pendingAssistantText = '';
   let turnCount = 0;
+  const voiceStartedAt = Date.now();
+  const voiceTranscript = []; // kept for the post-call summary card (ca4843)
   const cancelledCalls = new Set();
   // tuningCompat: o modelo rejeitou thinkingConfig/NON_BLOCKING no setup -> reconecta sem eles (VAD afinado continua).
   let tuningCompat = false;
@@ -9640,6 +9642,7 @@ function attachVoiceLiveWs(req, socket, head) {
   const persistVoiceMessage = (role, text) => {
     const clean = String(text || '').trim();
     if (!clean || !resolvedChatId) return;
+    if (voiceTranscript.length < 400) voiceTranscript.push({ role, text: clean.slice(0, 2000) });
     try {
       if (isWeb(resolvedChatId)) {
         const c = chat(resolvedChatId);
@@ -9704,6 +9707,23 @@ function attachVoiceLiveWs(req, socket, head) {
     const avgFirstAudioMs = lat.samples.length ? Math.round(lat.samples.reduce((a, b) => a + b, 0) / lat.samples.length) : null;
     if (voiceTrace) traceEnd(voiceTrace.id, { status: closeCode && closeCode !== 1000 ? 'error' : 'done', error: closeCode && closeCode !== 1000 ? String(closeReason || '') : '', model: activeModel });
     audit({ action: 'voice-live-end', chatId: resolvedChatId || '', bot: activeBot ? activeBot.id : DEFAULT_BOT, turns: turnCount, model: activeModel, ...(avgFirstAudioMs !== null ? { avgFirstAudioMs, latencySamples: lat.samples.length } : {}) });
+    // Post-call summary card in the panel chat (async; never blocks/breaks the close).
+    if (resolvedChatId && voiceTranscript.some((t) => t.role === 'user')) {
+      summarizeCallAndPublish({
+        source: 'voice-live',
+        callId: (voiceTrace && voiceTrace.id) || ('voice-' + voiceStartedAt),
+        chatId: resolvedChatId,
+        bot: activeBot ? activeBot.id : DEFAULT_BOT,
+        peer: 'Ligação no painel',
+        peerNumber: '',
+        direction: 'panel',
+        purpose: '',
+        durationSec: Math.round((Date.now() - voiceStartedAt) / 1000),
+        status: 'completed',
+        endedAt: new Date().toISOString(),
+        transcript: voiceTranscript.slice(),
+      }).catch(() => {});
+    }
   };
 
   const sendUpstreamJson = (obj) => {
@@ -13966,6 +13986,259 @@ function persistAiCallOutcome(rec) {
   }
 }
 
+// ---------- Post-call summary (ticket ca4843): structured summary + actionable 'call-summary' card ----------
+// Runs after a call ends (WaCalls /calls/ai outbound/inbound and the panel's Gemini Live voice call). Always
+// asynchronous and fully guarded: any failure falls back to a heuristic summary and never affects the hangup.
+const CALL_SUMMARIES_FILE = path.join(DATA_DIR, 'call-summaries.json');
+let callSummaries = loadState('call_summaries', CALL_SUMMARIES_FILE, []);
+const saveCallSummaries = () => saveState('call_summaries', CALL_SUMMARIES_FILE, callSummaries);
+const CALL_SUMMARY_MAX = 100;
+const CALL_SUMMARY_ENABLED = String(env.CALL_SUMMARY || 'on').toLowerCase() !== 'off';
+const CALL_SUMMARY_MODELS = String(env.CALL_SUMMARY_MODEL || 'gemini-3.8-flash,gemini-2.5-flash').split(',').map((x) => x.trim()).filter(Boolean);
+const CALL_SUMMARY_TIMEOUT_MS = Math.max(2000, Number(env.CALL_SUMMARY_TIMEOUT_MS) || 45000);
+const CALL_SUMMARY_ACTIONS = ['ticket', 'draft', 'followup'];
+const CALL_SUMMARY_API_BASE = String(env.CALL_SUMMARY_API_BASE || GEMINI_API_BASE).replace(/\/+(?![\s\S])/, '');
+
+function callTranscriptText(transcript, max = 24000) {
+  const lines = (Array.isArray(transcript) ? transcript : [])
+    .filter((t) => t && String(t.text || '').trim())
+    .map((t) => (t.role === 'user' ? 'Pessoa' : 'IA') + ': ' + String(t.text).replace(/\s+/g, ' ').trim());
+  let out = lines.join('\n');
+  if (out.length > max) out = '[...]\n' + out.slice(-max);
+  return out;
+}
+function cleanSummaryList(v, max = 8, len = 300) {
+  return (Array.isArray(v) ? v : []).map((x) => String((x && typeof x === 'object' ? (x.text || x.item || '') : x) || '').replace(/\s+/g, ' ').trim().slice(0, len)).filter(Boolean).slice(0, max);
+}
+// Heuristic fallback (no LLM): longest lines of the person + the AI's last line; no invented next steps.
+function heuristicCallSummary(info) {
+  const tr = (Array.isArray(info.transcript) ? info.transcript : []).filter((t) => t && String(t.text || '').trim());
+  const user = tr.filter((t) => t.role === 'user').map((t) => String(t.text).replace(/\s+/g, ' ').trim());
+  const picks = user.slice().sort((a, b) => b.length - a.length).slice(0, 4);
+  const keyPoints = user.filter((x) => picks.includes(x)).map((x) => x.slice(0, 240));
+  const lastAi = tr.filter((t) => t.role !== 'user').slice(-1).map((t) => String(t.text).replace(/\s+/g, ' ').trim().slice(0, 240));
+  if (lastAi.length) keyPoints.push('Encerramento: ' + lastAi[0]);
+  return {
+    title: String(info.purpose || 'Ligação com ' + info.peer).replace(/\s+/g, ' ').trim().slice(0, 90),
+    keyPoints: keyPoints.slice(0, 6),
+    nextSteps: [],
+    decisions: [],
+    engine: 'heuristic',
+  };
+}
+async function llmCallSummary(info) {
+  const apiKey = resolveGeminiApiKey();
+  if (!apiKey) throw new Error('sem GEMINI_API_KEY');
+  const transcript = callTranscriptText(info.transcript);
+  const prompt = [
+    'Resuma a ligação telefônica abaixo em português do Brasil, de forma objetiva e acionável.',
+    'Retorne APENAS JSON: {"title": string curta (até 80 caracteres), "keyPoints": [até 6 pontos-chave], "decisions": [decisões tomadas], "nextSteps": [{"text": ação concreta, "owner": "Caio"|"contato"|"IA"|"", "due": prazo em texto ou ""}]}.',
+    'Não invente fatos: se não houver próximos passos ou decisões, use listas vazias.',
+    'Contexto: ligação ' + (info.direction === 'inbound' ? 'recebida de ' : 'feita para ') + info.peer + (info.purpose ? '. Motivo: ' + String(info.purpose).slice(0, 600) : '') + '. Duração: ' + (info.durationSec || 0) + 's.',
+    'Transcrição (Pessoa = interlocutor, IA = assistente):\n' + transcript,
+  ].join('\n\n');
+  let lastErr = null;
+  for (const model of CALL_SUMMARY_MODELS) {
+    try {
+      const r = await fetch(CALL_SUMMARY_API_BASE + '/v1beta/models/' + encodeURIComponent(model) + ':generateContent', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+        body: JSON.stringify({
+          contents: [{ role: 'user', parts: [{ text: prompt }] }],
+          generationConfig: { responseMimeType: 'application/json', temperature: 0.2 },
+        }),
+        signal: AbortSignal.timeout(CALL_SUMMARY_TIMEOUT_MS),
+      });
+      if (!r.ok) throw new Error(model + ' HTTP ' + r.status);
+      const j = await r.json();
+      const parts = (j && j.candidates && j.candidates[0] && j.candidates[0].content && j.candidates[0].content.parts) || [];
+      const txt = parts.map((p) => (p && p.text) || '').join('').trim().replace(/^```(?:json)?\s*/i, '').replace(/```\s*(?![\s\S])/, '');
+      const o = JSON.parse(txt);
+      if (!o || typeof o !== 'object') throw new Error('resposta sem JSON');
+      const nextSteps = (Array.isArray(o.nextSteps) ? o.nextSteps : []).map((s) => (s && typeof s === 'object')
+        ? { text: String(s.text || '').replace(/\s+/g, ' ').trim().slice(0, 300), owner: String(s.owner || '').slice(0, 40), due: String(s.due || '').slice(0, 60) }
+        : { text: String(s || '').replace(/\s+/g, ' ').trim().slice(0, 300), owner: '', due: '' }).filter((s) => s.text).slice(0, 8);
+      return {
+        title: String(o.title || info.purpose || 'Ligação').replace(/\s+/g, ' ').trim().slice(0, 90),
+        keyPoints: cleanSummaryList(o.keyPoints, 6),
+        decisions: cleanSummaryList(o.decisions, 6),
+        nextSteps,
+        engine: 'gemini:' + model,
+      };
+    } catch (e) { lastErr = e; }
+  }
+  throw lastErr || new Error('falha no resumo');
+}
+function callSummaryText(s) {
+  const lines = ['📋 *Resumo da ligação* — ' + s.title];
+  lines.push('_' + (s.direction === 'inbound' ? 'Recebida de ' : 'Para ') + s.peer + ' · ' + (s.durationSec || 0) + 's_');
+  if (s.keyPoints.length) { lines.push('', '*Pontos-chave*'); for (const k of s.keyPoints) lines.push('- ' + k); }
+  if (s.decisions.length) { lines.push('', '*Decisões*'); for (const k of s.decisions) lines.push('- ' + k); }
+  if (s.nextSteps.length) {
+    lines.push('', '*Próximos passos*');
+    for (const n of s.nextSteps) lines.push('- ' + n.text + (n.owner ? ' (' + n.owner + ')' : '') + (n.due ? ' — ' + n.due : ''));
+  }
+  if (!s.keyPoints.length && !s.nextSteps.length) lines.push('', '_Sem conteúdo suficiente para um resumo._');
+  return lines.join('\n');
+}
+// Default follow-up time: next day 09:00 in the user's timezone.
+function defaultFollowupAt() {
+  const d = new Date(Date.now() + 24 * 3600 * 1000);
+  const day = new Intl.DateTimeFormat('en-CA', { timeZone: TZ, year: 'numeric', month: '2-digit', day: '2-digit' }).format(d);
+  let off = '';
+  try {
+    const p = new Intl.DateTimeFormat('en-US', { timeZone: TZ, timeZoneName: 'longOffset' }).formatToParts(d).find((x) => x.type === 'timeZoneName');
+    off = p ? String(p.value).replace('GMT', '') : '';
+  } catch {}
+  return day + 'T09:00:00' + (off || 'Z');
+}
+// Prefilled payloads for the card's 1-tap buttons (the panel may show/edit them before calling the action route).
+function callSummaryActions(s) {
+  const steps = s.nextSteps.map((n) => '- [ ] ' + n.text + (n.owner ? ' (' + n.owner + ')' : '') + (n.due ? ' — ' + n.due : '')).join('\n');
+  const points = s.keyPoints.map((k) => '- ' + k).join('\n');
+  const when = formatDecisionDate(s.endedAt || s.created);
+  const ticketDesc = ['Ligação ' + (s.direction === 'inbound' ? 'recebida de ' : 'para ') + s.peer + ' em ' + when + ' (' + (s.durationSec || 0) + 's).',
+    s.purpose ? 'Motivo: ' + s.purpose : '', points ? '\nPontos-chave:\n' + points : '', steps ? '\nPróximos passos:\n' + steps : '',
+    '\nResumo da ligação: ' + s.id].filter(Boolean).join('\n');
+  const draftBody = ['Oi! Resumo da nossa ligação:', points, s.nextSteps.length ? '\nPróximos passos:\n' + s.nextSteps.map((n) => '- ' + n.text + (n.due ? ' (' + n.due + ')' : '')).join('\n') : ''].filter(Boolean).join('\n');
+  const canSchedule = Boolean(s.chatId && chats[s.chatId] && !isDeleg(s.chatId));
+  return [
+    { id: 'ticket', label: 'Virar Ticket', method: 'POST', endpoint: '/admin/call-summaries/' + s.id + '/actions/ticket',
+      prefill: { title: ('Follow-up: ' + s.title).slice(0, 160), description: ticketDesc.slice(0, 8000), priority: 'medium', bot: s.bot || '', chatId: s.chatId || '' } },
+    { id: 'draft', label: 'Criar Rascunho', method: 'POST', endpoint: '/admin/call-summaries/' + s.id + '/actions/draft',
+      prefill: { channel: 'whatsapp', to: s.peerNumber || '', body: draftBody.slice(0, 4000), chatId: s.chatId || '', bot: s.bot || '', note: 'Resumo da ligação ' + s.id } },
+    { id: 'followup', label: 'Agendar follow-up', method: 'POST', endpoint: '/admin/call-summaries/' + s.id + '/actions/followup', disabled: !canSchedule,
+      ...(canSchedule ? {} : { disabledReason: 'chat de origem não aceita agendamentos' }),
+      prefill: { at: defaultFollowupAt(), chatId: s.chatId || '', description: ('Follow-up: ' + s.title).slice(0, 120),
+        prompt: ('Follow-up da ligação ' + (s.direction === 'inbound' ? 'recebida de ' : 'com ') + s.peer + ' (' + when + ').\n' + (points ? 'Pontos-chave:\n' + points + '\n' : '') + (steps ? 'Próximos passos combinados:\n' + steps + '\n' : '') + 'Lembre o usuário desses próximos passos de forma curta e pergunte o que já foi feito.').slice(0, 4000) } },
+  ];
+}
+function callSummaryCard(s) {
+  return {
+    type: 'call-summary',
+    version: 1,
+    summaryId: s.id,
+    callId: s.callId || '',
+    source: s.source,
+    direction: s.direction,
+    peer: s.peer,
+    durationSec: s.durationSec || 0,
+    status: s.status || '',
+    endedAt: s.endedAt || '',
+    title: s.title,
+    keyPoints: s.keyPoints,
+    decisions: s.decisions,
+    nextSteps: s.nextSteps,
+    engine: s.engine,
+    fallback: s.engine === 'heuristic',
+    actions: callSummaryActions(s),
+    done: s.actionsDone || {},
+  };
+}
+function callSummaryView(s) {
+  return { ...s, text: callSummaryText(s), card: callSummaryCard(s) };
+}
+// Publishes the card in the originating chat: web chat -> assistant message with meta.card; WhatsApp/Telegram
+// -> text summary in the chat + card in its panel mirror session.
+async function publishCallSummary(s) {
+  const text = callSummaryText(s);
+  const msg = { role: 'assistant', provider: 'call-summary', bot: s.bot || DEFAULT_BOT, text,
+    meta: { callSummary: true, card: callSummaryCard(s), aiCallId: s.callId || '', summaryId: s.id } };
+  const chatId = s.chatId;
+  if (chatId && isWeb(chatId) && chats[chatId]) {
+    const m = webAppend(chatId, msg);
+    s.messageId = m.id; s.postedChatId = chatId;
+  } else if (chatId && chats[chatId] && !isDeleg(chatId) && !isTaskChat(chatId)) {
+    remember(chatId, 'assistant', text, s.bot || DEFAULT_BOT);
+    const mid = mirrorAppend(chatId, msg);
+    if (mid) { s.postedChatId = mid; const h = webHistory(mid); s.messageId = (h[h.length - 1] || {}).id || ''; }
+    if (String(env.CALL_SUMMARY_NOTIFY || 'on').toLowerCase() !== 'off') {
+      const link = settings.panelUrl ? '\n🔗 ' + panelLink(mid ? '/#/chat/' + mid.slice(4) : '/#/inbox') : '';
+      await reply(chatId, text + link, true).catch((e) => log('call summary reply failed:', e.message));
+    }
+  }
+  webGlobalEmit({ type: 'call-summary', id: s.id, chatId: s.postedChatId || chatId || '', title: s.title, url: s.postedChatId ? '/#/chat/' + s.postedChatId.slice(4) : '/#/inbox' });
+  notifyPush({ title: 'Resumo da ligação', body: s.title + (s.nextSteps.length ? ' · ' + s.nextSteps.length + ' próximo(s) passo(s)' : ''), tag: 'call-summary-' + s.id, chatId: s.postedChatId || '', url: s.postedChatId ? '/#/chat/' + s.postedChatId.slice(4) : '/#/inbox', kind: 'call-summary' });
+}
+// Entry point. info: { source:'wacalls'|'voice-live', callId, chatId, bot, peer, peerNumber, direction, purpose,
+// durationSec, status, endedAt, transcript:[{role,text}] }. Never throws; returns the stored summary (or null).
+async function summarizeCallAndPublish(info) {
+  try {
+    if (!CALL_SUMMARY_ENABLED || !info) return null;
+    const tr = (Array.isArray(info.transcript) ? info.transcript : []).filter((t) => t && String(t.text || '').trim());
+    if (!tr.length) return null; // nothing was said (no answer, declined, error before connecting)
+    if (info.callId && callSummaries.some((x) => x.callId === info.callId && x.source === info.source)) return null;
+    let sum;
+    try { sum = await llmCallSummary({ ...info, transcript: tr }); }
+    catch (e) { log('call summary llm failed, using fallback:', e.message); sum = heuristicCallSummary({ ...info, transcript: tr }); sum.error = String(e.message || '').slice(0, 200); }
+    const s = {
+      id: crypto.randomBytes(4).toString('hex'),
+      source: info.source || 'wacalls',
+      callId: String(info.callId || ''),
+      chatId: String(info.chatId || ''),
+      bot: info.bot || DEFAULT_BOT,
+      peer: String(info.peer || ''),
+      peerNumber: String(info.peerNumber || ''),
+      direction: info.direction || 'outbound',
+      purpose: String(info.purpose || '').slice(0, 600),
+      durationSec: Number(info.durationSec) || 0,
+      status: String(info.status || ''),
+      endedAt: info.endedAt || new Date().toISOString(),
+      created: new Date().toISOString(),
+      ...sum,
+      transcriptLines: tr.length,
+      actionsDone: {},
+    };
+    callSummaries.push(s);
+    callSummaries = callSummaries.slice(-CALL_SUMMARY_MAX);
+    saveCallSummaries();
+    try { await publishCallSummary(s); } catch (e) { log('call summary publish failed:', e.message); }
+    saveCallSummaries();
+    audit({ action: 'call-summary', id: s.id, callId: s.callId, source: s.source, engine: s.engine, chatId: s.postedChatId || s.chatId });
+    return s;
+  } catch (e) {
+    log('call summary failed:', e.message);
+    return null;
+  }
+}
+// Refreshes the card stored in the chat message so the panel shows which buttons were already used.
+function refreshCallSummaryMessage(s) {
+  if (!s.postedChatId || !s.messageId || !chats[s.postedChatId]) return;
+  try { webUpdate(s.postedChatId, s.messageId, { meta: { callSummary: true, card: callSummaryCard(s), aiCallId: s.callId || '', summaryId: s.id } }); } catch {}
+}
+// POST /admin/call-summaries/:id/actions/:action  body = overrides of the action's prefill (+ again:true to repeat).
+async function runCallSummaryAction(id, action, b = {}, via = 'panel') {
+  const s = callSummaries.find((x) => x.id === id);
+  if (!s) throw draftError('resumo de ligação não encontrado', 404);
+  if (!CALL_SUMMARY_ACTIONS.includes(action)) throw draftError('ação inválida (use ticket, draft ou followup)', 400);
+  if (!s.actionsDone) s.actionsDone = {};
+  const prev = s.actionsDone[action];
+  if (prev && b.again !== true) return { alreadyDone: true, action, result: prev, summary: callSummaryView(s) };
+  const def = callSummaryActions(s).find((a) => a.id === action);
+  const overrides = { ...b };
+  delete overrides.again;
+  const payload = { ...def.prefill, ...overrides };
+  let result;
+  if (action === 'ticket') {
+    const t = createTicket(payload, via);
+    result = { type: 'ticket', id: t.id, title: t.title, url: '/#/board?ticket=' + t.id };
+  } else if (action === 'draft') {
+    if (!String(payload.to || '').trim()) throw draftError('informe o destinatário (to) do rascunho', 400);
+    const d = createDraft({ ...payload, kind: 'call-summary', source: 'call-summary' }, via);
+    result = { type: 'draft', id: d.id, status: d.status, url: draftInboxPath(d.id) };
+  } else {
+    if (def.disabled && !(payload.chatId && chats[payload.chatId])) throw draftError(def.disabledReason || 'agendamento indisponível', 400);
+    const sch = addSchedule({ chatId: payload.chatId, at: payload.cron ? undefined : payload.at, cron: payload.cron, prompt: payload.prompt, description: payload.description, ...(s.bot ? { bot: s.bot } : {}) });
+    result = { type: 'schedule', id: sch.id, at: sch.at || '', cron: sch.cron || '', url: '/#/schedules' };
+  }
+  result.at = new Date().toISOString();
+  s.actionsDone[action] = result;
+  saveCallSummaries();
+  refreshCallSummaryMessage(s);
+  audit({ action: 'call-summary-action', id: s.id, kind: action, ref: result.id, via });
+  return { ok: true, action, result, summary: callSummaryView(s) };
+}
+
 function aiCallView(rec) {
   return {
     id: rec.id,
@@ -13990,6 +14263,7 @@ function aiCallView(rec) {
     stats: rec.stats ? { ...rec.stats } : undefined,
     transcript: rec.transcript.slice(),
     summary: rec.summary || '',
+    callSummaryId: rec.callSummaryId || '',
   };
 }
 
@@ -14333,6 +14607,12 @@ async function startAiCall(body, via = 'api') {
     rec.durationSec = connectedAtMs ? Math.max(0, Math.round((endedMs - connectedAtMs) / 1000)) : 0;
     rec.summary = formatAiCallSummary(rec);
     persistAiCallOutcome(rec);
+    // Post-call structured summary card (ca4843): async, guarded, never affects the hangup.
+    summarizeCallAndPublish({
+      source: 'wacalls', callId: rec.id, chatId: rec.chatId, bot: rec.bot, peer: '+' + rec.to, peerNumber: rec.to,
+      direction: rec.direction, purpose: rec.purpose, durationSec: rec.durationSec, status: rec.status, endedAt: rec.endedAt,
+      transcript: rec.transcript,
+    }).then((cs) => { if (cs) rec.callSummaryId = cs.id; }).catch(() => {});
     audit({
       action: 'ai-call-end',
       id,
@@ -16118,6 +16398,17 @@ async function handleAdmin(req, res, u, raw) {
       if (b && c2 === 'approve' && m === 'POST') return send(200, await approveDraft(b, { ...body, idempotencyKey: body.idempotencyKey || req.headers['idempotency-key'] || '' }, 'panel'));
       if (b && c2 === 'cancel' && m === 'POST') return send(200, cancelDraft(b, body, 'panel'));
     }
+    if (a === 'call-summaries') {
+      if (!b && m === 'GET') {
+        const cid = u.searchParams.get('chatId') || '';
+        return send(200, callSummaries.filter((x) => !cid || x.chatId === cid || x.postedChatId === cid).slice().reverse().map(callSummaryView));
+      }
+      if (b && !c2 && m === 'GET') {
+        const s = callSummaries.find((x) => x.id === b);
+        return s ? send(200, callSummaryView(s)) : send(404, { error: 'resumo de ligação não encontrado' });
+      }
+      if (b && c2 === 'actions' && parts[3] && m === 'POST') return send(200, await runCallSummaryAction(b, parts[3], body, 'panel'));
+    }
     if (a === 'shortcuts') {
       if (b === 'config' && m === 'GET') {
         return send(200, {
@@ -16672,6 +16963,9 @@ server.on('upgrade', (req, socket, head) => {
 });
 
 export {
+  summarizeCallAndPublish,
+  heuristicCallSummary,
+  callSummaryView,
   parsePcmSampleRate,
   createPcmResampler,
   createPcmPacer,
