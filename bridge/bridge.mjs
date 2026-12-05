@@ -313,6 +313,8 @@ const defEffort = () => settings.claudeEffort || ENV_EFFORT;
 // win over the bot's; the bot's win over the global settings.
 const BOTS_FILE = path.join(DATA_DIR, 'bots.json');
 const BOTS_DIR = path.join(DATA_DIR, 'bots');
+const BOT_AVATAR_VIDEOS_DIR = env.BOT_AVATAR_VIDEOS_DIR || path.join(DATA_DIR, 'bot-avatars-animated');
+const BOT_AVATAR_VIDEO_ID_RE = /^[a-z0-9_-]{1,64}(?![\s\S])/;
 const DEFAULT_BOT = 'default';
 const BOT_FIELDS = ['name', 'emoji', 'avatar', 'color', 'description', 'instructions', 'provider', 'model', 'effort', 'agyModel', 'agyEffort', 'ocModel', 'cpModel', 'olModel', 'dsModel', 'memory', 'approvalMode', 'allowRules', 'blockRules', 'policyEnforce', 'sandboxed', 'autoTier', 'autoProvider'];
 const APPROVAL_MODES = ['ask', 'auto', 'when_asked', 'handoff', 'never'];
@@ -345,7 +347,155 @@ function botAutoMode(k, v) {
   if (v === false || v === 'off') return 'off';
   throw new Error(k + ' inválido: use "on", "off" ou "" (herdar)');
 }
-const botView = (b) => ({ ...b, autoTier: b.autoTier || '', autoProvider: b.autoProvider || '' });
+function getBotAvatarVideoInfo(botId) {
+  if (typeof botId !== 'string' || !BOT_AVATAR_VIDEO_ID_RE.test(botId)) return null;
+  const baseDir = path.resolve(BOT_AVATAR_VIDEOS_DIR);
+  const filePath = path.resolve(baseDir, botId + '.mp4');
+  if (path.dirname(filePath) !== baseDir) return null;
+  let st;
+  try {
+    st = fs.statSync(filePath);
+  } catch {
+    return null;
+  }
+  if (!st.isFile()) return null;
+  const size = st.size;
+  const mtimeMs = st.mtimeMs;
+  const ver = Math.floor(mtimeMs);
+  const etag = '"' + size + '-' + ver + '"';
+  const url = '/bots/' + encodeURIComponent(botId) + '/avatar-video?v=' + ver;
+  return { filePath, size, mtimeMs, etag, url };
+}
+function etagMatches(ifNoneMatch, currentEtag) {
+  const raw = String(ifNoneMatch || '').trim();
+  if (!raw || !currentEtag) return false;
+  const norm = (t) => t.trim().replace(/^W\//i, '');
+  const target = norm(currentEtag);
+  for (const part of raw.split(',')) {
+    const token = part.trim();
+    if (!token) continue;
+    if (token === '*' || norm(token) === target) return true;
+  }
+  return false;
+}
+function parseByteRange(rangeHeader, size) {
+  const raw = String(rangeHeader || '').trim();
+  if (!/^bytes=/i.test(raw)) return null;
+  const spec = raw.slice(6).trim();
+  if (!spec || spec.includes(',')) return null;
+  const m = /^(\d*)-(\d*)(?![\s\S])/.exec(spec);
+  if (!m) return null;
+  const startStr = m[1];
+  const endStr = m[2];
+  if (!startStr && !endStr) return null;
+  if (size <= 0) return null;
+  let start;
+  let end;
+  if (!startStr) {
+    const suffix = Number(endStr);
+    if (!Number.isSafeInteger(suffix) || suffix <= 0) return null;
+    start = Math.max(0, size - suffix);
+    end = size - 1;
+  } else if (!endStr) {
+    start = Number(startStr);
+    if (!Number.isSafeInteger(start) || start < 0 || start >= size) return null;
+    end = size - 1;
+  } else {
+    start = Number(startStr);
+    end = Number(endStr);
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end)) return null;
+    if (start < 0 || start > end || start >= size) return null;
+    if (end >= size) end = size - 1;
+  }
+  return { start, end };
+}
+function streamFileRange(filePath, rangeOpts, res) {
+  const stream = rangeOpts
+    ? fs.createReadStream(filePath, { start: rangeOpts.start, end: rangeOpts.end })
+    : fs.createReadStream(filePath);
+  const cleanup = () => { if (!stream.destroyed) stream.destroy(); };
+  res.on('close', cleanup);
+  stream.on('error', (err) => {
+    cleanup();
+    if (!res.headersSent) {
+      const code = err && err.code === 'ENOENT' ? 404 : 500;
+      const body = JSON.stringify({ error: code === 404 ? 'avatar animado não encontrado' : 'erro ao ler avatar animado' });
+      res.writeHead(code, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body), 'X-Content-Type-Options': 'nosniff' });
+      res.end(body);
+    } else {
+      try { res.destroy(); } catch {}
+    }
+  });
+  stream.pipe(res);
+}
+function serveBotAvatarVideo(req, res, id) {
+  const isHead = req.method === 'HEAD';
+  const sendErr = (code, msg) => {
+    const body = JSON.stringify({ error: msg });
+    res.writeHead(code, {
+      'Content-Type': 'application/json',
+      'Content-Length': Buffer.byteLength(body),
+      'X-Content-Type-Options': 'nosniff',
+    });
+    res.end(isHead ? undefined : body);
+  };
+  if (req.method !== 'GET' && !isHead) {
+    res.writeHead(405, { 'Content-Type': 'application/json', Allow: 'GET, HEAD', 'X-Content-Type-Options': 'nosniff' });
+    return res.end(JSON.stringify({ error: 'método não suportado' }));
+  }
+  if (typeof id !== 'string' || !BOT_AVATAR_VIDEO_ID_RE.test(id)) {
+    return sendErr(400, 'id inválido');
+  }
+  if (!Object.prototype.hasOwnProperty.call(bots, id)) {
+    return sendErr(404, 'avatar animado não encontrado');
+  }
+  const info = getBotAvatarVideoInfo(id);
+  if (!info) {
+    return sendErr(404, 'avatar animado não encontrado');
+  }
+  const commonHeaders = {
+    'Accept-Ranges': 'bytes',
+    'Cache-Control': 'private, max-age=86400',
+    ETag: info.etag,
+    'X-Content-Type-Options': 'nosniff',
+  };
+  if (etagMatches(req.headers['if-none-match'], info.etag)) {
+    res.writeHead(304, commonHeaders);
+    return res.end();
+  }
+  const rangeHeader = req.headers.range;
+  if (rangeHeader !== undefined && String(rangeHeader).trim() !== '') {
+    const parsed = parseByteRange(rangeHeader, info.size);
+    if (!parsed) {
+      res.writeHead(416, {
+        ...commonHeaders,
+        'Content-Range': 'bytes */' + info.size,
+      });
+      return res.end();
+    }
+    const chunkSize = parsed.end - parsed.start + 1;
+    res.writeHead(206, {
+      ...commonHeaders,
+      'Content-Type': 'video/mp4',
+      'Content-Range': 'bytes ' + parsed.start + '-' + parsed.end + '/' + info.size,
+      'Content-Length': chunkSize,
+    });
+    if (isHead) return res.end();
+    return streamFileRange(info.filePath, parsed, res);
+  }
+  res.writeHead(200, {
+    ...commonHeaders,
+    'Content-Type': 'video/mp4',
+    'Content-Length': info.size,
+  });
+  if (isHead) return res.end();
+  if (info.size === 0) return res.end();
+  return streamFileRange(info.filePath, null, res);
+}
+const botView = (b) => {
+  const av = b && b.id ? getBotAvatarVideoInfo(b.id) : null;
+  return { ...b, autoTier: b.autoTier || '', autoProvider: b.autoProvider || '', avatarVideo: av ? av.url : null };
+};
 function botPatch(b, body, via) {
   const autoModes = {};
   for (const k of ['autoTier', 'autoProvider']) if (k in body) autoModes[k] = botAutoMode(k, body[k]);
@@ -16175,7 +16325,8 @@ function reliabilityView(opts = {}) {
 async function handleAdmin(req, res, u, raw) {
   const send = (code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(obj)); };
   if (!adminAuthorized(req)) return send(ADMIN_TOKEN ? 401 : 503, { error: ADMIN_TOKEN ? 'não autorizado' : 'BRIDGE_ADMIN_TOKEN não configurado' });
-  const parts = u.pathname.split('/').slice(2).map(decodeURIComponent); // after /admin
+  let parts;
+  try { parts = u.pathname.split('/').slice(2).map(decodeURIComponent); } catch { return send(400, { error: 'URL inválida' }); } // after /admin
   const m = req.method;
   if (parts[0] === 'wacalls') {
     if (parts[1] === 'status' && !parts[2] && m === 'GET') return send(200, await wacallsStatus());
@@ -16723,6 +16874,9 @@ async function handleAdmin(req, res, u, raw) {
           memorySize: readBotMemory(x.id).length })));
       }
       if (!b && m === 'POST') return send(200, botView(createBot(body)));
+      if (b && c2 === 'avatar-video' && !parts[3] && (m === 'GET' || m === 'HEAD')) {
+        return serveBotAvatarVideo(req, res, b);
+      }
       const bt = bots[b];
       if (!bt) return send(404, { error: 'bot não encontrado' });
       if (c2 === 'generate-avatar' && m === 'POST') {
@@ -17437,10 +17591,20 @@ const server = http.createServer((req, res) => {
     }
     if (u.pathname === '/bots' || u.pathname.startsWith('/bots/')) {
       if (!isLocal(req)) { res.writeHead(403); return res.end(); }
+      const segs = u.pathname.split('/');
+      if (segs.length === 4 && segs[3] === 'avatar-video' && (req.method === 'GET' || req.method === 'HEAD')) {
+        let decodedId = '';
+        try { decodedId = decodeURIComponent(segs[2] || ''); } catch { decodedId = ''; }
+        return serveBotAvatarVideo(req, res, decodedId);
+      }
       try {
-        const id = u.pathname.split('/')[2];
+        const id = segs[2];
+        const sub = segs[3];
         let out;
-        if (!id && req.method === 'GET') out = Object.values(bots).map((x) => ({ id: x.id, name: x.name, emoji: x.emoji, description: x.description || '', instructions: x.instructions || '', autoTier: x.autoTier || '', autoProvider: x.autoProvider || '' }));
+        if (!id && req.method === 'GET') out = Object.values(bots).map((x) => {
+          const av = getBotAvatarVideoInfo(x.id);
+          return { id: x.id, name: x.name, emoji: x.emoji, description: x.description || '', instructions: x.instructions || '', autoTier: x.autoTier || '', autoProvider: x.autoProvider || '', avatarVideo: av ? av.url : null };
+        });
         else if (!id && req.method === 'POST') {
           let body;
           try {
@@ -17467,8 +17631,8 @@ const server = http.createServer((req, res) => {
           const created = createBot(allowed, 'agent');
           out = botView(created);
         }
-        else if (id && req.method === 'GET' && bots[id]) out = botView(bots[id]);
-        else if (id && req.method === 'PATCH' && bots[id]) {
+        else if (id && !sub && req.method === 'GET' && bots[id]) out = botView(bots[id]);
+        else if (id && !sub && req.method === 'PATCH' && bots[id]) {
           const body = JSON.parse(raw.toString('utf8') || '{}');
           const allowed = {};
           for (const k of ['instructions', 'description', 'emoji', 'avatar']) if (k in body) allowed[k] = body[k];
