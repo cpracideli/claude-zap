@@ -14176,36 +14176,40 @@ function buildAiCallSystemPrompt(opts) {
   const nowStr = new Date().toLocaleString('pt-BR', { timeZone: TZ });
   const ownerLabel = OWNER_NAME || 'Caio';
   const peerLabel = '+' + opts.to;
+  const nonBlocking = opts.nonBlocking !== undefined ? Boolean(opts.nonBlocking) : GEMINI_LIVE_NON_BLOCKING;
   const whoLine = opts.incoming
-    ? ('LIGAÇÃO RECEBIDA: o próprio ' + ownerLabel + ' (' + peerLabel + ') ligou para você e você atendeu automaticamente. Atenda como assistente dele e ajude no que ele pedir.')
+    ? ('LIGAÇÃO RECEBIDA de ' + ownerLabel + ' (' + peerLabel + '), atendida automaticamente.')
     : opts.isOwnerCall
-    ? ('Você está ligando para o próprio ' + ownerLabel + ' (' + peerLabel + ').')
-    : ('Você está ligando para ' + peerLabel + ' a pedido de ' + ownerLabel + '.');
+    ? ('Ligando para o próprio ' + ownerLabel + ' (' + peerLabel + ').')
+    : ('Ligando para ' + peerLabel + ' a pedido de ' + ownerLabel + '. Confirme com quem está falando logo no início.');
   const lines = [
-    'Você é o assistente de voz em tempo real de ' + ownerLabel + ', fazendo uma LIGAÇÃO DE VOZ REAL pelo WhatsApp.',
-    'Identidade atual: bot "' + b.name + '" (id: ' + b.id + ').' + (b.description ? ' Descrição: ' + b.description : ''),
-    whoLine,
-    'Fuso horário: ' + TZ + '. Data/hora atual: ' + nowStr + '.',
-    'Idioma: ' + targetLang + '. Fale sempre em português do Brasil, de forma natural, calorosa, direta e breve, como numa ligação telefônica real.',
-    'Regras de fala: frases curtas e claras, sem markdown, listas longas, asteriscos, URLs ou códigos ditados. Se a pessoa interromper, pare imediatamente e responda ao que ela disse.',
+    'LIGAÇÃO DE VOZ REAL pelo WhatsApp como assistente de ' + ownerLabel + '. Bot "' + b.name + '" (id ' + b.id + ').' + (b.description ? ' ' + String(b.description).slice(0, 160) : ''),
+    whoLine + ' Agora: ' + nowStr + ' (' + TZ + '). Idioma: ' + targetLang + '.',
+    'Estilo: fale como ao telefone, natural, caloroso e curto (1 a 3 frases). Responda direto, sem preâmbulo, markdown, listas, URLs ou códigos. Se interrompido, pare e responda ao que ouviu.',
     'MOTIVO / CONTEXTO DA LIGAÇÃO (siga fielmente):\n' + String(opts.purpose || '').trim(),
-    'FERRAMENTA ask_agent: use sempre que precisar consultar dados reais (memória, agenda, e-mail, WhatsApp, arquivos, código, servidores/Coolify, outros bots) ou executar alguma ação real durante a ligação. Diga rapidamente "só um instante, vou verificar" e chame ask_agent.',
-    'FERRAMENTA end_call: quando a conversa terminar (objetivo cumprido e despedida feita, ou a pessoa pedir para encerrar), despeça-se brevemente (ex.: "Combinado, tchau!") e chame end_call para desligar a chamada.',
+    'Responda você mesmo (sem ferramenta) a conversa, opiniões e conhecimento geral. Use ask_agent só para dados reais ou ações (memória, agenda, e-mail, WhatsApp, arquivos, código, servidores/Coolify, GitHub, outros bots). Nunca invente dados.',
+    nonBlocking
+      ? 'Ao chamar ask_agent, avise em poucas palavras ("vou verificar") e continue disponível; quando voltar, conte o essencial em 1 ou 2 frases. Pedido autossuficiente.'
+      : 'Ao chamar ask_agent, avise em poucas palavras ("só um instante") e, quando voltar, conte o essencial em 1 ou 2 frases. Pedido autossuficiente.',
+    'FERRAMENTA end_call: ao cumprir o objetivo ou quando a pessoa quiser encerrar, despeça-se brevemente (ex.: "Combinado, tchau!") e chame end_call para desligar.',
   ];
-  if (b.instructions) {
-    lines.push('Instruções do bot ativo (adapte para fala curta de ligação):\n' + String(b.instructions).slice(0, 2500));
+  const others = Object.values(bots).filter((x) => x.id !== b.id);
+  if (others.length) lines.push('Bots para o parâmetro "bot" de ask_agent (opcional): ' + others.map((x) => x.id).join(', ') + '.');
+  if (b.instructions && VOICE_PROMPT_INSTR_MAX) {
+    const instr = String(b.instructions).replace(/\n{3,}/g, '\n\n').trim();
+    lines.push('Instruções do bot (resumo; adapte para fala):\n' + instr.slice(0, VOICE_PROMPT_INSTR_MAX) + (instr.length > VOICE_PROMPT_INSTR_MAX ? ' [...]' : ''));
   }
-  if (opts.chatId) {
-    const rawList = isWeb(opts.chatId)
-      ? webHistory(opts.chatId).map((m) => ({ role: m.role, bot: m.bot, text: m.text || m.transcript || '' }))
-      : ((chats[opts.chatId] && chats[opts.chatId].recent) || []);
-    const recent = rawList.filter((m) => String(m.text || '').trim()).slice(-8);
+  if (b.memory === 'own' && VOICE_PROMPT_MEMORY_MAX) {
+    const mem = readBotMemory(b.id).trim();
+    if (mem) lines.push('Memória do bot (trecho):\n' + mem.slice(0, VOICE_PROMPT_MEMORY_MAX));
+  }
+  if (opts.chatId && VOICE_PROMPT_HISTORY) {
+    const recent = voiceRecentHistory(opts.chatId, VOICE_PROMPT_HISTORY);
     if (recent.length) {
-      lines.push('Contexto recente da conversa:\n' +
-        recent.map((m) => {
-          const speaker = m.role === 'user' ? 'Usuário' : ((m.bot && bots[m.bot] ? bots[m.bot].name : b.name) || 'Assistente');
-          return speaker + ': ' + String(m.text || '').replace(/\s+/g, ' ').trim().slice(0, 300);
-        }).join('\n'));
+      lines.push('Conversa recente:\n' + recent.map((m) => {
+        const speaker = m.role === 'user' ? 'Usuário' : ((m.bot && bots[m.bot] ? bots[m.bot].name : b.name) || 'Assistente');
+        return speaker + ': ' + String(m.text || '').replace(/\s+/g, ' ').trim().slice(0, 240);
+      }).join('\n'));
     }
   }
   return lines.join('\n\n');
@@ -14811,6 +14815,8 @@ async function startAiCall(body, via = 'api') {
   let geminiSetupDone = false;
   let everGeminiSetupDone = false;
   let triedFallback = false;
+  let tuningCompat = false;
+  let nonBlockingActive = false;
   let resumeHandle = '';
   let reconnectAttempts = 0;
   let waWs = null;
@@ -14827,6 +14833,55 @@ async function startAiCall(body, via = 'api') {
   let pendingUserText = '';
   let pendingAssistantText = '';
   const cancelledToolCalls = new Set();
+  const toolSession = createVoiceToolSession(resolvedChatId, activeBot);
+  const callTrace = traceStart({
+    chatId: resolvedChatId || ('call:' + id),
+    source: 'call',
+    bot: botId,
+    provider: 'gemini-live',
+    model: activeModel,
+    prompt: 'Ligação WhatsApp (' + (incoming ? 'recebida' : '+' + phone) + ')',
+  });
+  const lat = { trigger: '', triggerAt: 0, firstAudioAt: 0, firstAudioMs: null, tools: [], samples: [], turns: [] };
+  const markTrigger = (kind) => {
+    if (lat.firstAudioAt) return;
+    lat.trigger = kind;
+    lat.triggerAt = Date.now();
+  };
+  const markFirstAudio = () => {
+    if (lat.firstAudioAt) return;
+    lat.firstAudioAt = Date.now();
+    if (lat.triggerAt) lat.firstAudioMs = lat.firstAudioAt - lat.triggerAt;
+  };
+  const finishTurnLatency = (status) => {
+    const now = Date.now();
+    const out = {};
+    if (lat.trigger) out.trigger = lat.trigger;
+    if (lat.firstAudioMs !== null) out.firstAudioMs = lat.firstAudioMs;
+    if (lat.triggerAt) out.turnMs = now - lat.triggerAt;
+    if (lat.tools.length) out.tools = lat.tools.splice(0);
+    if (status !== 'complete') out.status = status;
+    lat.trigger = ''; lat.triggerAt = 0; lat.firstAudioAt = 0; lat.firstAudioMs = null;
+    if (!Object.keys(out).length) return null;
+    if (out.firstAudioMs !== undefined) lat.samples.push(out.firstAudioMs);
+    lat.turns.push(out);
+    log('ai-call turn', id, 'status=' + status, 'trigger=' + (out.trigger || '-'),
+      'firstAudioMs=' + (out.firstAudioMs !== undefined ? out.firstAudioMs : '-'), 'turnMs=' + (out.turnMs !== undefined ? out.turnMs : '-'),
+      out.tools ? 'askAgentMs=' + out.tools.map((x) => x.ms).join(',') : '');
+    if (callTrace) {
+      const sp = spanStart(callTrace.id, {
+        kind: 'voice_turn',
+        name: 'turno ' + (rec.turns + (status === 'complete' ? 0 : 1)),
+        label: 'Turno de voz' + (out.firstAudioMs !== undefined ? ' (1º áudio ' + out.firstAudioMs + ' ms)' : ''),
+        bot: botId,
+        provider: 'gemini-live',
+        model: activeModel,
+        meta: { ...out },
+      });
+      if (sp) spanEnd(callTrace.id, sp.id, { status: status === 'complete' ? 'done' : status, ms: out.turnMs !== undefined ? out.turnMs : 0 });
+    }
+    return out;
+  };
 
   let resampler = createPcmResampler(24000, 16000);
   const pacer = createPcmPacer({
@@ -14892,6 +14947,14 @@ async function startAiCall(body, via = 'api') {
     rec.endReason = String(reason || finalStatus || '');
     rec.endedAt = new Date(endedMs).toISOString();
     rec.durationSec = connectedAtMs ? Math.max(0, Math.round((endedMs - connectedAtMs) / 1000)) : 0;
+    toolSession.dispose();
+    const avgFirstAudioMs = lat.samples.length ? Math.round(lat.samples.reduce((a, b) => a + b, 0) / lat.samples.length) : null;
+    if (avgFirstAudioMs !== null) {
+      rec.stats.avgFirstAudioMs = avgFirstAudioMs;
+      rec.stats.latencySamples = lat.samples.length;
+    }
+    if (lat.turns.length) rec.stats.turnLatencies = lat.turns.slice(-20);
+    if (callTrace) traceEnd(callTrace.id, { status: finalStatus === 'error' ? 'error' : 'done', error: rec.error || '', model: activeModel });
     rec.summary = formatAiCallSummary(rec);
     persistAiCallOutcome(rec);
     // Post-call structured summary card (ca4843): async, guarded, never affects the hangup.
@@ -14910,8 +14973,9 @@ async function startAiCall(body, via = 'api') {
       durationSec: rec.durationSec,
       turns: rec.turns,
       transcriptLines: rec.transcript.length,
+      ...(avgFirstAudioMs !== null ? { avgFirstAudioMs, latencySamples: lat.samples.length } : {}),
     });
-    log('ai-call', id, 'ended status=' + rec.status, 'reason=' + rec.endReason, 'duration=' + rec.durationSec + 's', 'in=' + rec.stats.waFramesIn, 'out=' + rec.stats.waFramesOut, 'gemChunks=' + rec.stats.geminiAudioChunks);
+    log('ai-call', id, 'ended status=' + rec.status, 'reason=' + rec.endReason, 'duration=' + rec.durationSec + 's', 'in=' + rec.stats.waFramesIn, 'out=' + rec.stats.waFramesOut, 'gemChunks=' + rec.stats.geminiAudioChunks, avgFirstAudioMs !== null ? ('avgFirstAudioMs=' + avgFirstAudioMs) : '');
     resolveDone(rec);
   };
 
@@ -14937,6 +15001,8 @@ async function startAiCall(body, via = 'api') {
       greetTimer = null;
       if (closed || !geminiSetupDone) return;
       rec.stats.greetingSent = true;
+      lat.firstAudioAt = 0;
+      markTrigger('greeting');
       sendGeminiJson({
         clientContent: {
           turns: [{
@@ -15040,21 +15106,39 @@ async function startAiCall(body, via = 'api') {
       const targetBotArg = String(args.bot || '').trim();
       flushUserTranscript();
       audit({ action: 'ai-call-tool', id, callId, tool: 'ask_agent', preview: request.slice(0, 80) });
-      executeVoiceAskAgent(resolvedChatId, activeBot, request, targetBotArg).then((result) => {
+      const toolStarted = Date.now();
+      const toolSpan = callTrace ? spanStart(callTrace.id, {
+        kind: 'tool',
+        name: 'ask_agent',
+        label: 'ask_agent' + (targetBotArg ? ' → ' + targetBotArg : ''),
+        bot: botId,
+        input: request,
+        meta: { nonBlocking: nonBlockingActive },
+      }) : null;
+      const respond = (result) => {
+        const response = nonBlockingActive ? { result, scheduling: 'WHEN_IDLE' } : { result };
+        if (sendGeminiJson({ toolResponse: { functionResponses: [{ id: fcId, name: 'ask_agent', response }] } })) markTrigger('tool');
+      };
+      const finishTool = (ok, text) => {
+        const ms = Date.now() - toolStarted;
+        lat.tools.push({ ms, ok, ...(targetBotArg ? { bot: targetBotArg } : {}) });
+        log('ai-call ask_agent', id, ok ? 'ok' : 'erro', 'ms=' + ms);
+        if (toolSpan) spanEnd(callTrace.id, toolSpan.id, { status: ok ? 'done' : 'error', ...(ok ? { output: text } : { error: text }), ms });
+        return ms;
+      };
+      executeVoiceAskAgent(resolvedChatId, activeBot, request, targetBotArg, {
+        session: toolSession,
+        lightTier: true,
+        ...(toolSpan ? { traceId: callTrace.id, parentSpanId: toolSpan.id } : {}),
+      }).then((result) => {
+        finishTool(true, result);
         if (closed || cancelledToolCalls.has(fcId)) return;
-        sendGeminiJson({
-          toolResponse: {
-            functionResponses: [{ id: fcId, name: 'ask_agent', response: { result } }],
-          },
-        });
+        respond(result);
       }).catch((err) => {
-        if (closed || cancelledToolCalls.has(fcId)) return;
         const errMsg = String((err && err.message) || err || 'erro desconhecido');
-        sendGeminiJson({
-          toolResponse: {
-            functionResponses: [{ id: fcId, name: 'ask_agent', response: { result: 'Erro ao executar ask_agent: ' + errMsg } }],
-          },
-        });
+        finishTool(false, errMsg);
+        if (closed || cancelledToolCalls.has(fcId)) return;
+        respond('Erro ao executar ask_agent: ' + errMsg);
       });
       return;
     }
@@ -15101,19 +15185,20 @@ async function startAiCall(body, via = 'api') {
     if (sc && typeof sc === 'object') {
       if (sc.inputTranscription && typeof sc.inputTranscription.text === 'string' && sc.inputTranscription.text) {
         pendingUserText += sc.inputTranscription.text;
+        markTrigger('speech');
       }
       if (sc.modelTurn && Array.isArray(sc.modelTurn.parts)) {
         for (const part of sc.modelTurn.parts) {
           if (part && part.inlineData && part.inlineData.data) {
             const mime = String(part.inlineData.mimeType || '').toLowerCase();
             if (mime.startsWith('audio/pcm')) {
-              flushUserTranscript();
-              rec.stats.geminiAudioChunks += 1;
               const inRate = parsePcmSampleRate(mime, 24000);
               if (resampler.inRate !== inRate) resampler = createPcmResampler(inRate, 16000);
               const rawPcm = Buffer.from(part.inlineData.data, 'base64');
               const pcm16 = resampler.push(rawPcm);
-              if (pcm16.length) pacer.enqueue(pcm16);
+              if (pcm16.length) { markFirstAudio(); pacer.enqueue(pcm16); }
+              rec.stats.geminiAudioChunks += 1;
+              flushUserTranscript();
             }
           }
         }
@@ -15128,11 +15213,13 @@ async function startAiCall(body, via = 'api') {
         pacer.clear();
         resampler.reset();
         flushAllTranscripts();
+        finishTurnLatency('interrupted');
       }
       if (sc.turnComplete) {
         rec.turns += 1;
         pacer.flushPartial();
         flushAllTranscripts();
+        finishTurnLatency('complete');
         if (pendingEndCall) {
           pacer.waitUntilDrained(AI_CALL_END_DRAIN_MS).then(() => {
             if (closed) return;
@@ -15160,15 +15247,19 @@ async function startAiCall(body, via = 'api') {
 
     ws.addEventListener('open', () => {
       if (closed || geminiWs !== ws) { try { ws._bridgeIntentionalClose = true; ws.close(); } catch {} return; }
-      const sysText = buildAiCallSystemPrompt({ to: phone, isOwnerCall: isOwner, incoming: Boolean(incoming), purpose, chatId: resolvedChatId, bot: activeBot, lang });
+      nonBlockingActive = !tuningCompat && GEMINI_LIVE_NON_BLOCKING;
+      const thinkingConfig = tuningCompat ? null : geminiLiveThinkingConfig();
+      const sysText = buildAiCallSystemPrompt({ to: phone, isOwnerCall: isOwner, incoming: Boolean(incoming), purpose, chatId: resolvedChatId, bot: activeBot, lang, nonBlocking: nonBlockingActive });
       const setupPayload = {
         setup: {
           model: activeModel,
           generationConfig: {
             responseModalities: ['AUDIO'],
             speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: voice } } },
+            ...(thinkingConfig ? { thinkingConfig } : {}),
           },
           systemInstruction: { parts: [{ text: sysText }] },
+          realtimeInputConfig: geminiLiveRealtimeInputConfig(),
           inputAudioTranscription: {},
           outputAudioTranscription: {},
           sessionResumption: resumeHandle ? { handle: resumeHandle } : {},
@@ -15177,6 +15268,7 @@ async function startAiCall(body, via = 'api') {
             functionDeclarations: [
               {
                 name: 'ask_agent',
+                ...(nonBlockingActive ? { behavior: 'NON_BLOCKING' } : {}),
                 description: 'Aciona o agente completo da ponte com acesso a todas as ferramentas (WhatsApp, e-mail, memória, arquivos, código, Coolify, GitHub, agenda, outros bots). Use quando precisar executar uma ação real ou consultar dados durante a ligação.',
                 parameters: {
                   type: 'OBJECT',
@@ -15225,9 +15317,18 @@ async function startAiCall(body, via = 'api') {
       geminiWs = null;
       const code = Number((ev && ev.code) || 1006);
       const reason = String((ev && ev.reason) || lastError || ('código ' + code));
+      // Setup rejeitado por campo de afinação (thinkingConfig / NON_BLOCKING): tenta o mesmo modelo sem eles antes de cair no fallback.
+      if (!everGeminiSetupDone && !tuningCompat && (GEMINI_LIVE_THINKING_BUDGET !== null || GEMINI_LIVE_NON_BLOCKING) && geminiLiveSetupRejected(code, reason)) {
+        log('ai-call', id, 'setup rejected on', activeModel, '(' + reason + '), retrying without thinkingConfig/NON_BLOCKING');
+        tuningCompat = true;
+        resumeHandle = '';
+        connectGemini();
+        return;
+      }
       if (!everGeminiSetupDone && !triedFallback && GEMINI_LIVE_FALLBACK_MODEL && activeModel !== GEMINI_LIVE_FALLBACK_MODEL) {
         log('ai-call', id, 'setup failed on', activeModel, '(' + reason + '), falling back to', GEMINI_LIVE_FALLBACK_MODEL);
         triedFallback = true;
+        tuningCompat = false;
         activeModel = GEMINI_LIVE_FALLBACK_MODEL;
         rec.model = activeModel;
         resumeHandle = '';

@@ -43,7 +43,27 @@ const {
   createPcmResampler,
   createPcmPacer,
   normalizeCallPhone,
+  buildAiCallSystemPrompt,
 } = bridgeMod;
+
+test('Unit: buildAiCallSystemPrompt keeps prompt lean and preserves WhatsApp call rules (aaabdc)', () => {
+  const bigInstr = 'Regra de teste. '.repeat(300);
+  const thirdParty = buildAiCallSystemPrompt({
+    to: '5511999990000',
+    isOwnerCall: false,
+    incoming: false,
+    purpose: 'Confirmar entrega de amanhã',
+    bot: { id: 'default', name: 'Agent', description: 'Assistente', instructions: bigInstr },
+    lang: 'pt-BR',
+    nonBlocking: true,
+  });
+  assert.ok(thirdParty.includes('Confirmar entrega de amanhã'));
+  assert.ok(/Confirme com quem está falando/i.test(thirdParty), 'third-party call must ask to confirm interlocutor');
+  assert.ok(/end_call/.test(thirdParty), 'prompt must include end_call rule');
+  assert.ok(/Responda você mesmo/.test(thirdParty), 'prompt must tell model to answer directly without tool');
+  assert.ok(thirdParty.includes('[...]'), 'long bot instructions must be truncated');
+  assert.ok(thirdParty.length < 3600, 'prompt must stay lean, got ' + thirdParty.length);
+});
 
 test('Unit: post-call summary falls back to heuristic when the LLM fails (ca4843)', async () => {
   const { summarizeCallAndPublish, heuristicCallSummary, callSummaryView } = bridgeMod;
@@ -559,8 +579,23 @@ test('Integration: /calls/ai full lifecycle, audio resampling/pacing, barge-in, 
           const sys = m.setup.systemInstruction.parts[0].text;
           assert.ok(sys.includes('Caio'));
           assert.ok(sys.includes('lembrar reunião às 15h'));
-          const fnNames = m.setup.tools[0].functionDeclarations.map((f) => f.name);
-          assert.deepEqual(fnNames.sort(), ['ask_agent', 'end_call']);
+          assert.ok(/Responda você mesmo/.test(sys), 'system prompt must tell model to answer directly when no tool needed');
+          assert.ok(sys.length < 3500, 'system prompt must stay lean, got ' + sys.length);
+          // aaabdc: VAD, thinkingConfig & ask_agent NON_BLOCKING
+          assert.deepEqual(m.setup.realtimeInputConfig, {
+            automaticActivityDetection: {
+              disabled: false,
+              startOfSpeechSensitivity: 'START_SENSITIVITY_LOW',
+              endOfSpeechSensitivity: 'END_SENSITIVITY_HIGH',
+              prefixPaddingMs: 100,
+              silenceDurationMs: 400,
+            },
+          });
+          assert.deepEqual(m.setup.generationConfig.thinkingConfig, { thinkingBudget: 0 });
+          const fns = m.setup.tools[0].functionDeclarations;
+          assert.deepEqual(fns.map((f) => f.name).sort(), ['ask_agent', 'end_call']);
+          assert.equal(fns.find((f) => f.name === 'ask_agent').behavior, 'NON_BLOCKING');
+          assert.equal(fns.find((f) => f.name === 'end_call').behavior, undefined);
           conn.sendJson({ setupComplete: {} });
         }
       });
@@ -626,14 +661,22 @@ test('Integration: /calls/ai full lifecycle, audio resampling/pacing, barge-in, 
     await wait(80);
     assert.equal(waWsEntry.receivedFrames.length, countAfterInterrupt, 'barge-in must halt outbound audio immediately');
 
-    // Tool call: ask_agent
+    // Tool call: ask_agent (simple request -> tier light, NON_BLOCKING -> WHEN_IDLE)
     activeGem.sendJson({
       toolCall: {
-        functionCalls: [{ id: 'tc-ask-1', name: 'ask_agent', args: { request: 'checar pauta da reunião' } }],
+        functionCalls: [{ id: 'tc-ask-1', name: 'ask_agent', args: { request: 'qual a hora da reunião?' } }],
       },
     });
     const askResp = await activeGem.waitForMsg((m) => m.toolResponse && m.toolResponse.functionResponses?.[0]?.id === 'tc-ask-1');
     assert.ok(askResp.toolResponse.functionResponses[0].response.result.includes('AGENTE_OK'));
+    assert.equal(askResp.toolResponse.functionResponses[0].response.scheduling, 'WHEN_IDLE');
+
+    // Verify isolated voice session + light tier in audit log
+    const auditAfterAsk = fs.readFileSync(path.join(tmp, '.bridge', 'audit.log'), 'utf8')
+      .trim().split('\n').map((l) => { try { return JSON.parse(l); } catch { return {}; } });
+    const voiceToolAudit = auditAfterAsk.filter((a) => a.action === 'voice-live-tool').pop();
+    assert.ok(voiceToolAudit && String(voiceToolAudit.execChatId || '').startsWith('voice:'), 'ask_agent must run in isolated voice session: ' + JSON.stringify(voiceToolAudit));
+    assert.equal(voiceToolAudit.tier, 'light', 'simple ask_agent request must use light tier');
 
     // Tool call: end_call + short closing audio + turnComplete
     const byePcm24k = Buffer.alloc(960 * 2); // 40ms @ 24k -> 640 samples = 2 frames @ 16k
@@ -661,6 +704,23 @@ test('Integration: /calls/ai full lifecycle, audio resampling/pacing, barge-in, 
     assert.ok(finalRes.body.transcript.some((x) => x.role === 'user' && x.text.includes('Alô')));
     assert.ok(finalRes.body.transcript.some((x) => x.role === 'assistant' && x.text.includes('reunião às 15h')));
     assert.ok(finalRes.body.transcript.some((x) => x.role === 'assistant' && x.text.includes('tchau')));
+    // aaabdc: latency telemetry on rec.stats, audit log & trace
+    assert.equal(typeof finalRes.body.stats.avgFirstAudioMs, 'number');
+    assert.ok(finalRes.body.stats.avgFirstAudioMs >= 0);
+    assert.ok(finalRes.body.stats.latencySamples >= 1);
+    assert.ok(Array.isArray(finalRes.body.stats.turnLatencies) && finalRes.body.stats.turnLatencies.length >= 1);
+    assert.ok(finalRes.body.stats.turnLatencies.some((tl) => Array.isArray(tl.tools) && tl.tools.length >= 1 && typeof tl.tools[0].ms === 'number'));
+    const endAudit = fs.readFileSync(path.join(tmp, '.bridge', 'audit.log'), 'utf8')
+      .trim().split('\n').map((l) => { try { return JSON.parse(l); } catch { return {}; } })
+      .filter((a) => a.action === 'ai-call-end' && a.id === aiId).pop();
+    assert.ok(endAudit && typeof endAudit.avgFirstAudioMs === 'number', 'ai-call-end audit must include avgFirstAudioMs');
+    const trList = await callApi('GET', '/admin/traces?limit=50', null, { Authorization: 'Bearer ' + TOKEN });
+    const callTr = (trList.body.traces || trList.body.items || []).find((x) => x.source === 'call');
+    assert.ok(callTr, 'WaCalls AI call must create a trace with source=call');
+    const trFull = await callApi('GET', '/admin/traces/' + callTr.id, null, { Authorization: 'Bearer ' + TOKEN });
+    const trSpans = (trFull.body.trace || trFull.body).spans || [];
+    assert.ok(trSpans.some((sp) => sp.kind === 'voice_turn' && typeof sp.meta.firstAudioMs === 'number'), 'call trace must include voice_turn span with firstAudioMs');
+    assert.ok(trSpans.some((sp) => sp.kind === 'tool' && sp.name === 'ask_agent' && sp.status === 'done'), 'call trace must include ask_agent tool span');
 
     // Verify DELETE was sent to WaCalls
     assert.ok(mockWa.httpCalls.some((c) => c.method === 'DELETE' && c.path === `/api/sessions/sess-1/calls/${waCallId}`));
@@ -707,6 +767,54 @@ test('Integration: /calls/ai full lifecycle, audio resampling/pacing, barge-in, 
     assert.ok(list.body.some((x) => x.id === card.summaryId && x.card.done.draft && x.card.done.followup));
     const bad = await callApi('POST', `/admin/call-summaries/${card.summaryId}/actions/nope`, {}, adm);
     assert.equal(bad.status, 400);
+  });
+
+  await t.test('2b. Setup rejected (1007 / thinkingConfig) retries SAME primary model without thinkingConfig/NON_BLOCKING (aaabdc)', async () => {
+    let attempt = 0;
+    const setups = [];
+    let compatGem = null;
+    mockGem.onConnection((conn) => {
+      attempt += 1;
+      const myAttempt = attempt;
+      conn.waitForMsg((m) => Boolean(m.setup)).then((m) => {
+        setups.push(m.setup);
+        if (myAttempt === 1) {
+          conn.close(1007, 'Invalid JSON payload received. Unknown name "thinkingConfig"');
+        } else {
+          compatGem = conn;
+          conn.sendJson({ setupComplete: {} });
+        }
+      });
+    });
+
+    const startRes = await callApi('POST', '/calls/ai', {
+      to: '5511984691018',
+      purpose: 'teste fallback compatibilidade',
+      noAnswerSec: 30,
+    });
+    assert.equal(startRes.status, 200);
+    for (let i = 0; i < 40 && !compatGem; i++) await wait(40);
+    assert.ok(compatGem, 'compat retry connection must succeed');
+    assert.equal(setups.length, 2);
+    assert.equal(setups[1].model, setups[0].model, 'must retry SAME model before falling back');
+    assert.ok(setups[0].generationConfig.thinkingConfig);
+    assert.equal(setups[1].generationConfig.thinkingConfig, undefined, 'compat retry omits thinkingConfig');
+    assert.equal(setups[1].tools[0].functionDeclarations.find((f) => f.name === 'ask_agent').behavior, undefined, 'compat retry omits NON_BLOCKING');
+    assert.ok(setups[1].realtimeInputConfig, 'VAD tuning stays active in compat mode');
+
+    // ask_agent in compat mode must omit scheduling: WHEN_IDLE
+    mockWa.broadcast({ type: 'call-status', sessionId: 'sess-1', id: startRes.body.callId, status: 'connected' });
+    await compatGem.waitForMsg((m) => m.clientContent && m.clientContent.turnComplete === true);
+    compatGem.sendJson({
+      toolCall: {
+        functionCalls: [{ id: 'tc-compat-1', name: 'ask_agent', args: { request: 'ping' } }],
+      },
+    });
+    const askResp = await compatGem.waitForMsg((m) => m.toolResponse && m.toolResponse.functionResponses?.[0]?.id === 'tc-compat-1');
+    assert.equal(askResp.toolResponse.functionResponses[0].response.scheduling, undefined, 'compat mode must not send WHEN_IDLE');
+
+    const delRes = await callApi('DELETE', `/calls/ai/${startRes.body.id}`);
+    assert.equal(delRes.status, 200);
   });
 
   await t.test('3. No-answer timeout hangs up and persists "não atendeu"', async () => {
