@@ -308,17 +308,24 @@ const sys = get('--append-system-prompt') || '';
 const botMatch = sys.match(/você é o bot "([^"]+)"/);
 const botName = botMatch ? botMatch[1] : 'default';
 console.log(JSON.stringify({ type: 'system', subtype: 'init', model: 'sonnet' }));
-setTimeout(() => {
-  console.log(JSON.stringify({
-    type: 'result',
-    result: 'TOOL_RESULT(bot=' + botName + '): ' + p.slice(-160),
-    session_id: 'sess-voice-1',
-    is_error: false,
-    num_turns: 1,
-    duration_ms: 50,
-    total_cost_usd: 0.001,
-  }));
-}, p.includes('__SLOW__') ? 700 : 30);
+if (p.includes('__FAIL__')) {
+  setTimeout(() => {
+    console.error('falha simulada ao gerar organograma');
+    process.exit(1);
+  }, 20);
+} else {
+  setTimeout(() => {
+    console.log(JSON.stringify({
+      type: 'result',
+      result: 'TOOL_RESULT(bot=' + botName + '): ' + p.slice(-160),
+      session_id: 'sess-voice-1',
+      is_error: false,
+      num_turns: 1,
+      duration_ms: 50,
+      total_cost_usd: 0.001,
+    }));
+  }, p.includes('__SLOW__') ? 700 : 30);
+}
 `);
   return fakeClaude;
 }
@@ -501,6 +508,10 @@ test('Gemini Live voice bridge end-to-end', async (t) => {
     assert.equal(setupMsg.setup.tools[0].functionDeclarations[0].behavior, 'NON_BLOCKING');
     assert.ok(sysText.length < 3000, 'voice system prompt must stay lean, got ' + sysText.length);
     assert.ok(/Responda você mesmo/.test(sysText), 'prompt must tell the model to answer directly when no tool is needed');
+    // #4490a3: regras explícitas para falha de ask_agent (não prometer tentar depois, oferecer POST /tasks, não inventar fatos)
+    assert.ok(/POST \/tasks/.test(sysText), 'voice live prompt must mention background task (POST /tasks) on ask_agent failure');
+    assert.ok(/Nunca prometa tentar mais tarde/i.test(sysText), 'voice live prompt must forbid empty promises to try later');
+    assert.ok(/invente fatos/i.test(sysText), 'voice live prompt must forbid inventing facts');
 
     // JSON ping -> pong
     client.sendText({ type: 'ping' });
@@ -642,6 +653,28 @@ test('Gemini Live voice bridge end-to-end', async (t) => {
     assert.equal(toolTurn.json.latency.tools[0].ok, true);
     assert.equal(typeof toolTurn.json.latency.tools[0].ms, 'number');
 
+    // #4490a3: erro em ask_agent retorna motivo + diretriz anti-promessa/oferecer POST /tasks/não inventar fatos
+    upstreamConn.sendJson({
+      toolCall: {
+        functionCalls: [{
+          id: 'call-fail-1',
+          name: 'ask_agent',
+          args: { request: 'gerar organograma __FAIL__' },
+        }],
+      },
+    });
+    const failResp = await upstreamConn.waitForMsg(
+      (m) => m.toolResponse && m.toolResponse.functionResponses?.[0]?.id === 'call-fail-1'
+    );
+    const failResultText = failResp.toolResponse.functionResponses[0].response.result;
+    assert.ok(failResultText.includes('Erro ao executar ask_agent'), 'error response must identify ask_agent failure');
+    assert.ok(failResultText.includes('POST /tasks'), 'error response must instruct model to offer background task POST /tasks');
+    assert.ok(/NÃO prometa tentar mais tarde/i.test(failResultText), 'error response must forbid promising to try later');
+    assert.ok(/NÃO invente fatos/i.test(failResultText), 'error response must forbid inventing facts');
+    assert.equal(failResp.toolResponse.functionResponses[0].response.scheduling, 'WHEN_IDLE');
+    const toolErr = await client.waitFor((f) => f.opcode === 1 && f.json?.type === 'tool' && f.json.status === 'error');
+    assert.equal(toolErr.json.name, 'ask_agent');
+
     client.close(1000);
     sseReq.destroy();
     await wait(120);
@@ -765,6 +798,10 @@ test('Gemini Live voice bridge end-to-end', async (t) => {
     assert.ok(Date.parse(res.body.expiresAt) > Date.now() + 20 * 60000);
     assert.ok(res.body.systemInstruction.includes('perguntar_agente'));
     assert.ok(res.body.systemInstruction.includes('contexto anterior importante'));
+    // #4490a3: regras explícitas no buildVoiceTokenSystemInstruction
+    assert.ok(res.body.systemInstruction.includes('POST /tasks'), 'voice token prompt must offer POST /tasks on failure');
+    assert.ok(/NUNCA prometa tentar mais tarde/i.test(res.body.systemInstruction), 'voice token prompt must forbid promising to try later');
+    assert.ok(/NUNCA invente fatos/i.test(res.body.systemInstruction), 'voice token prompt must forbid inventing facts');
     assert.ok(!JSON.stringify(res.body).includes('vault-key-999'), 'must never leak real API key');
 
     const authCall = mockGemini.httpCalls.find((c) => c.pathname === '/v1alpha/auth_tokens');

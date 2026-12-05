@@ -9453,6 +9453,7 @@ function buildVoiceTokenSystemInstruction(chatId, bot, lang) {
     'Fuso horário: ' + TZ + '. Data/hora atual: ' + nowStr + '.',
     'Idioma: ' + targetLang + '. Responda sempre em português do Brasil, com frases curtas, naturais e próprias para fala (sem markdown, listas longas, asteriscos, URLs ou códigos ditados).',
     'REGRA OBRIGATÓRIA DE FERRAMENTA (perguntar_agente): para qualquer coisa que exija ação real, dados pessoais, memória, ferramentas, agenda, e-mail, WhatsApp, arquivos, código, servidores/Coolify, GitHub, pesquisas ou consulta a outros bots, CHAME a função perguntar_agente passando o pedido completo. Não invente informações nem diga que não consegue fazer; diga rapidamente que vai verificar e chame perguntar_agente. Quando o texto voltar, resuma o resultado de forma natural e curta em voz alta.',
+    'ERRO EM FERRAMENTA: se perguntar_agente falhar (erro ou tempo limite), diga o motivo real em 1 frase curta e ofereça criar uma tarefa em segundo plano (POST /tasks) que entrega o resultado no chat. NUNCA prometa tentar mais tarde ou depois sem ter criado uma tarefa ou agendamento real. NUNCA invente fatos, ações ou detalhes não retornados pela ferramenta.',
   ];
   if (b.instructions) {
     lines.push('Instruções do bot ativo (adapte para fala curta):\n' + String(b.instructions).slice(0, 3000));
@@ -9751,6 +9752,7 @@ function buildVoiceLiveSystemPrompt(chatId, bot, lang, opts = {}) {
       ? 'Ao chamar ask_agent, avise em poucas palavras ("vou verificar") e continue disponível; quando o resultado chegar, conte o essencial em uma ou duas frases.'
       : 'Ao chamar ask_agent, avise em poucas palavras ("só um instante") e, quando voltar, conte o essencial em uma ou duas frases.',
     'O pedido para ask_agent deve ser autossuficiente (inclua nomes, datas e o que o usuário quer).',
+    'Se ask_agent falhar (erro ou tempo limite), diga o motivo real em 1 frase e ofereça criar uma tarefa em segundo plano (POST /tasks) que entrega o resultado no chat. Nunca prometa tentar mais tarde ou depois sem ter criado tarefa ou agendamento real, nem invente fatos ou detalhes não retornados pela ferramenta.',
   ];
   const others = Object.values(bots).filter((x) => x.id !== b.id);
   if (others.length) lines.push('Bots para o parâmetro "bot" de ask_agent (opcional): ' + others.map((x) => x.id).join(', ') + '.');
@@ -9799,6 +9801,11 @@ function createVoiceToolSession(originChatId, activeBot) {
   };
 }
 
+function formatVoiceToolError(errMsg) {
+  const clean = String(errMsg || 'erro desconhecido').replace(/\s+/g, ' ').trim().slice(0, 400);
+  return 'Erro ao executar ask_agent: ' + clean + '. Instrução obrigatória: diga ao usuário esse motivo em 1 frase curta e ofereça criar uma tarefa em segundo plano (POST /tasks) que entrega o resultado no chat. NÃO prometa tentar mais tarde ou depois sem criar tarefa/agendamento real, e NÃO invente fatos ou detalhes não retornados.';
+}
+
 async function executeVoiceAskAgent(chatId, activeBot, request, targetBotArg, opts = {}) {
   const reqText = String(request || '').trim();
   if (!reqText) throw new Error('parâmetro "request" vazio');
@@ -9832,7 +9839,8 @@ async function executeVoiceAskAgent(chatId, activeBot, request, targetBotArg, op
           const started = Date.now();
           const r = await runTurn(execChatId, resolvedBot ? resolvedBot.id : null, toolPrompt, null, null, null, runExtra);
           const ms = r.usage ? r.usage.ms : Date.now() - started;
-          recordRun(recordChatId, { prompt: ('[voz] ' + reqText).slice(0, 80), ms, cost: r.usage ? r.usage.cost : 0, error: r.stopped ? 'interrompido' : r.error });
+          const runErr = timedOut ? ('tempo limite excedido (' + Math.round(GEMINI_LIVE_TOOL_TIMEOUT_MS / 1000) + 's)') : (r.stopped ? 'interrompido' : r.error);
+          recordRun(recordChatId, { prompt: ('[voz] ' + reqText).slice(0, 80), ms, cost: r.usage ? r.usage.cost : 0, error: runErr });
           resolve(r);
         } catch (e) {
           reject(e);
@@ -10118,7 +10126,7 @@ function attachVoiceLiveWs(req, socket, head) {
       const errMsg = String((err && err.message) || err || 'erro desconhecido');
       const ms = finishTool(false, errMsg);
       if (closed || cancelledCalls.has(callId)) return;
-      respond('Erro ao executar ask_agent: ' + errMsg);
+      respond(formatVoiceToolError(errMsg));
       wsSendText(socket, { type: 'tool', name: 'ask_agent', status: 'error', detail: request, summary: errMsg.slice(0, 300), ms });
     });
   };
@@ -14242,6 +14250,7 @@ function buildAiCallSystemPrompt(opts) {
     nonBlocking
       ? 'Ao chamar ask_agent, avise em poucas palavras ("vou verificar") e continue disponível; quando voltar, conte o essencial em 1 ou 2 frases. Pedido autossuficiente.'
       : 'Ao chamar ask_agent, avise em poucas palavras ("só um instante") e, quando voltar, conte o essencial em 1 ou 2 frases. Pedido autossuficiente.',
+    'Se ask_agent falhar, diga o motivo real em 1 frase e ofereça criar uma tarefa em segundo plano (POST /tasks) que entrega no chat; nunca prometa tentar mais tarde sem tarefa/agendamento real nem invente fatos não retornados.',
     'FERRAMENTA end_call: ao cumprir o objetivo ou quando a pessoa quiser encerrar, despeça-se brevemente (ex.: "Combinado, tchau!") e chame end_call para desligar.',
   ];
   const others = Object.values(bots).filter((x) => x.id !== b.id);
@@ -15189,7 +15198,7 @@ async function startAiCall(body, via = 'api') {
         const errMsg = String((err && err.message) || err || 'erro desconhecido');
         finishTool(false, errMsg);
         if (closed || cancelledToolCalls.has(fcId)) return;
-        respond('Erro ao executar ask_agent: ' + errMsg);
+        respond(formatVoiceToolError(errMsg));
       });
       return;
     }
@@ -17665,6 +17674,9 @@ export {
   validateGitBranch,
   parseGitHubRepoSpec,
   detectProviderErrorResponse,
+  buildVoiceTokenSystemInstruction,
+  buildVoiceLiveSystemPrompt,
+  formatVoiceToolError,
 };
 
 if (env.BRIDGE_IMPORT_ONLY !== '1') {
