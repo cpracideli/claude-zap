@@ -19,6 +19,7 @@ const mcp = get('--mcp-config');
 const info = { model: get('--model'), effort: get('--effort'), resume: get('--resume'), hasBots: sys.includes('BOTS:'),
   instr: (sys.match(/INSTR-[A-Z]+/) || [''])[0], mem: (sys.match(/MEM-[A-Z]+/) || [''])[0], strict: a.includes('--strict-mcp-config'),
   mcp: mcp ? Object.keys(JSON.parse(fs.readFileSync(mcp, 'utf8')).mcpServers) : null, webhookDoc: sys.includes('/hooks/'),
+  botCreateDoc: sys.includes('POST http://127.0.0.1:') && sys.includes('/bots -H'),
   payload: (p.match(/PAYLOAD-[A-Z0-9]+/) || [''])[0], trig: (p.match(/gatilho: ([^\\]]+)\\]/) || ['', ''])[1] };
 const text = p.includes('QUIETPLEASE') ? 'NADA_A_RELATAR' : 'ECHO ' + JSON.stringify(info);
 console.log(JSON.stringify({ type: 'result', result: text, session_id: 'sess-' + Date.now(), is_error: false, num_turns: 1, duration_ms: 50, total_cost_usd: 0 }));
@@ -78,6 +79,7 @@ try {
   await api('POST', '/web/' + c2.id.slice(4) + '/messages', { text: 'pesquise' });
   e = echo(await until(() => lastWeb(c2.id)));
   check('bot instructions, memory, model, effort used', e.instr === 'INSTR-ALPHA' && e.mem === 'MEM-BRAVO' && e.model === 'sonnet' && e.effort === 'low' && e.hasBots, e);
+  check('bridge prompt documents local POST /bots creation (#e25631)', e.botCreateDoc === true, e);
 
   // chat override beats bot
   await api('PATCH', '/chats/' + encodeURIComponent(c2.id), { model: 'opus' });
@@ -107,6 +109,102 @@ try {
   r = await api('POST', '/bots/' + B + '/restore', { at: hist[0].at });
   check('restore instructions', r.body.instructions === 'INSTR-ALPHA' && r.body.history.length === 2);
   check('local /bots list', Array.isArray(await local('GET', '/bots')));
+
+  // --- local POST /bots (#e25631): creation, validation, whitelist, slug collision, audit & cleanup ---
+  const localRaw = async (method, p, rawBody) => {
+    const res = await fetch(base + p, { method, headers: { 'Content-Type': 'application/json' }, body: rawBody });
+    const text = await res.text();
+    let json = null;
+    try { json = JSON.parse(text); } catch {}
+    return { status: res.status, body: json, text };
+  };
+  // Validation errors (400 + { error })
+  const badJson = await localRaw('POST', '/bots', '{json invalido');
+  check('local POST /bots rejects invalid JSON (400)', badJson.status === 400 && badJson.body && typeof badJson.body.error === 'string', badJson);
+  const missName = await localRaw('POST', '/bots', JSON.stringify({ description: 'desc', instructions: 'inst' }));
+  check('local POST /bots requires name (400)', missName.status === 400 && missName.body && /name/.test(missName.body.error), missName);
+  const emptyName = await localRaw('POST', '/bots', JSON.stringify({ name: '   ', description: 'desc', instructions: 'inst' }));
+  check('local POST /bots rejects blank name (400)', emptyName.status === 400 && emptyName.body && /name/.test(emptyName.body.error), emptyName);
+  const longName = await localRaw('POST', '/bots', JSON.stringify({ name: 'A'.repeat(41), description: 'desc', instructions: 'inst' }));
+  check('local POST /bots rejects name > 40 chars (400)', longName.status === 400 && longName.body && /40/.test(longName.body.error), longName);
+  const missDesc = await localRaw('POST', '/bots', JSON.stringify({ name: 'BotX', instructions: 'inst' }));
+  check('local POST /bots requires description (400)', missDesc.status === 400 && missDesc.body && /description/.test(missDesc.body.error), missDesc);
+  const longDesc = await localRaw('POST', '/bots', JSON.stringify({ name: 'BotX', description: 'D'.repeat(301), instructions: 'inst' }));
+  check('local POST /bots rejects description > 300 chars (400)', longDesc.status === 400 && longDesc.body && /300/.test(longDesc.body.error), longDesc);
+  const missInstr = await localRaw('POST', '/bots', JSON.stringify({ name: 'BotX', description: 'desc' }));
+  check('local POST /bots requires instructions (400)', missInstr.status === 400 && missInstr.body && /instructions/.test(missInstr.body.error), missInstr);
+  const emptyInstr = await localRaw('POST', '/bots', JSON.stringify({ name: 'BotX', description: 'desc', instructions: '   ' }));
+  check('local POST /bots rejects blank instructions (400)', emptyInstr.status === 400 && emptyInstr.body && /instructions/.test(emptyInstr.body.error), emptyInstr);
+  const longInstr = await localRaw('POST', '/bots', JSON.stringify({ name: 'BotX', description: 'desc', instructions: 'I'.repeat(20001) }));
+  check('local POST /bots rejects instructions > 20000 chars (400)', longInstr.status === 400 && longInstr.body && /20000/.test(longInstr.body.error), longInstr);
+
+  // Valid creation with sensitive fields -> sensitive fields ignored, allowed fields persisted
+  const createdLocal = await localRaw('POST', '/bots', JSON.stringify({
+    name: '  Analista Dados  ',
+    description: 'Especialista em SQL e planilhas',
+    instructions: 'INSTR-DADOS responda com foco em métricas.',
+    emoji: '📊',
+    color: '#0a84ff',
+    policyEnforce: true,
+    sandboxed: true,
+    allowRules: 'Bash:*',
+    blockRules: 'Edit:*',
+    approvalMode: 'handoff',
+    mcp: ['pw'],
+    provider: 'opencode',
+    model: 'opus',
+  }));
+  check('local POST /bots creates bot (200) and ignores sensitive fields',
+    createdLocal.status === 200 &&
+    createdLocal.body &&
+    createdLocal.body.id === 'analista-dados' &&
+    createdLocal.body.name === 'Analista Dados' &&
+    createdLocal.body.description === 'Especialista em SQL e planilhas' &&
+    createdLocal.body.instructions === 'INSTR-DADOS responda com foco em métricas.' &&
+    createdLocal.body.emoji === '📊' &&
+    createdLocal.body.color === '#0a84ff' &&
+    !createdLocal.body.policyEnforce &&
+    !createdLocal.body.sandboxed &&
+    !createdLocal.body.allowRules &&
+    !createdLocal.body.blockRules &&
+    !createdLocal.body.approvalMode &&
+    createdLocal.body.mcp === null &&
+    !createdLocal.body.provider &&
+    !createdLocal.body.model,
+    createdLocal);
+
+  // Persisted in bots.json & visible in GET /bots
+  const persistedBots = JSON.parse(fs.readFileSync(path.join(tmp, '.bridge', 'bots.json'), 'utf8'));
+  check('local POST /bots persists in bots.json', Boolean(persistedBots['analista-dados']) && !persistedBots['analista-dados'].policyEnforce && persistedBots['analista-dados'].mcp === null);
+  const localList = await local('GET', '/bots');
+  check('local POST /bots appears in GET /bots', Array.isArray(localList) && localList.some((x) => x.id === 'analista-dados' && x.description === 'Especialista em SQL e planilhas'));
+
+  // Name collision generates unique slug without overwriting existing bot
+  const createdCollision = await localRaw('POST', '/bots', JSON.stringify({
+    name: 'Analista Dados',
+    description: 'Segunda versão do analista',
+    instructions: 'INSTR-DADOS2',
+  }));
+  check('local POST /bots name collision generates unique slug without overwriting',
+    createdCollision.status === 200 &&
+    createdCollision.body &&
+    createdCollision.body.id === 'analista-dados-2' &&
+    (await local('GET', '/bots/analista-dados')).description === 'Especialista em SQL e planilhas',
+    createdCollision);
+
+  // Audit log records bot-create with via:'agent' (no duplicate)
+  const auditRows = fs.readFileSync(path.join(tmp, '.bridge', 'audit.log'), 'utf8')
+    .trim().split('\n').map((l) => { try { return JSON.parse(l); } catch { return {}; } });
+  const createAudits1 = auditRows.filter((a) => a.action === 'bot-create' && a.id === 'analista-dados');
+  check('local POST /bots audits bot-create once with via:"agent"', createAudits1.length === 1 && createAudits1[0].via === 'agent', createAudits1);
+
+  // New bot can receive delegation via POST /bots/:id/ask
+  const askCreated = await localRaw('POST', '/bots/analista-dados/ask', JSON.stringify({ from: c1.id, question: 'verifique metricas', wait: 10 }));
+  check('bot created via local POST /bots receives /ask delegation', askCreated.status === 200 && askCreated.body && askCreated.body.status === 'done' && String(askCreated.body.answer || '').includes('INSTR-DADOS'), askCreated);
+
+  // Clean up test bots created via local POST /bots
+  await api('DELETE', '/bots/analista-dados');
+  await api('DELETE', '/bots/analista-dados-2');
 
   // --- WhatsApp /bot command ---
   await wa('/bot pesquisador');

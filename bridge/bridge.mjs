@@ -373,15 +373,15 @@ function botPatch(b, body, via) {
   b.updated = new Date().toISOString();
   return b;
 }
-function createBot(body) {
+function createBot(body, via = 'panel') {
   if (!String(body.name || '').trim()) throw new Error('nome obrigatório');
   const id = botSlug(body.name);
   const b = { id, name: '', memory: 'own', mcp: null, created: new Date().toISOString() };
-  botPatch(b, { emoji: '✨', ...body, name: String(body.name).trim() });
+  botPatch(b, { emoji: '✨', ...body, name: String(body.name).trim() }, via);
   delete b.history;
   bots[id] = b;
   saveBots();
-  audit({ action: 'bot-create', id });
+  audit({ action: 'bot-create', id, via });
   return b;
 }
 function readBotMemory(id) { try { return fs.readFileSync(botMemFile(id), 'utf8'); } catch { return ''; } }
@@ -926,7 +926,7 @@ function botPrompt(b, chatId) {
         '  CUSTO (opcional no corpo): "tier":"light|standard|heavy" escolhe o MENOR modelo que resolve (light = consulta/recado/tradução curta; standard = tarefa comum de 1-3 passos; heavy = código, arquitetura, debug, multi-etapa). Sem tier, a ponte estima pela pergunta. "review":true faz um modelo um nível acima revisar e, se reprovar, o especialista corrige (padrão: revisa automaticamente entregas do tier standard). Cada pedido abre sessão nova com resumo do histórico; use "continue":true só quando precisar da sessão anterior do especialista (ex.: ajuste fino logo após uma entrega). Prefira um pedido bem completo a vários pedidos pequenos.');
     }
   }
-  lines.push('Para mudar as suas próprias instruções quando o usuário pedir ("a partir de agora, sempre..."), rode: curl -s -X PATCH http://127.0.0.1:' + PORT + '/bots/' + b.id + ' -H "Content-Type: application/json" -d \'{"instructions":"texto completo novo"}\' (a versão anterior fica no histórico e pode ser restaurada no painel). Listar bots: curl -s http://127.0.0.1:' + PORT + '/bots');
+  lines.push('Para mudar as suas próprias instruções quando o usuário pedir ("a partir de agora, sempre..."), rode: curl -s -X PATCH http://127.0.0.1:' + PORT + '/bots/' + b.id + ' -H "Content-Type: application/json" -d \'{"instructions":"texto completo novo"}\' (a versão anterior fica no histórico e pode ser restaurada no painel). Listar bots: curl -s http://127.0.0.1:' + PORT + '/bots   Criar bot especialista: curl -s -X POST http://127.0.0.1:' + PORT + '/bots -H "Content-Type: application/json" -d \'{"name":"Nome","description":"quando usar","instructions":"instruções completas"}\'');
   return lines.join('\n');
 }
 
@@ -17441,6 +17441,32 @@ const server = http.createServer((req, res) => {
         const id = u.pathname.split('/')[2];
         let out;
         if (!id && req.method === 'GET') out = Object.values(bots).map((x) => ({ id: x.id, name: x.name, emoji: x.emoji, description: x.description || '', instructions: x.instructions || '', autoTier: x.autoTier || '', autoProvider: x.autoProvider || '' }));
+        else if (!id && req.method === 'POST') {
+          let body;
+          try {
+            body = JSON.parse(raw.toString('utf8') || '{}');
+          } catch {
+            throw new Error('JSON inválido no corpo da requisição');
+          }
+          if (!body || typeof body !== 'object' || Array.isArray(body)) {
+            throw new Error('corpo JSON deve ser um objeto');
+          }
+          const name = typeof body.name === 'string' ? body.name.trim() : '';
+          const description = typeof body.description === 'string' ? body.description.trim() : '';
+          const instructions = typeof body.instructions === 'string' ? body.instructions.trim() : '';
+          if (!name) throw new Error('campo "name" obrigatório');
+          if (name.length > 40) throw new Error('campo "name" excede o limite de 40 caracteres');
+          if (!description) throw new Error('campo "description" obrigatório');
+          if (description.length > 300) throw new Error('campo "description" excede o limite de 300 caracteres');
+          if (!instructions) throw new Error('campo "instructions" obrigatório');
+          if (instructions.length > 20000) throw new Error('campo "instructions" excede o limite de 20000 caracteres');
+          const allowed = { name, description, instructions };
+          for (const k of ['emoji', 'color', 'avatar']) {
+            if (typeof body[k] === 'string' && body[k].trim()) allowed[k] = body[k];
+          }
+          const created = createBot(allowed, 'agent');
+          out = botView(created);
+        }
         else if (id && req.method === 'GET' && bots[id]) out = botView(bots[id]);
         else if (id && req.method === 'PATCH' && bots[id]) {
           const body = JSON.parse(raw.toString('utf8') || '{}');
@@ -17452,7 +17478,7 @@ const server = http.createServer((req, res) => {
         } else throw new Error('bot não encontrado ou método não suportado');
         res.writeHead(200, { 'Content-Type': 'application/json' });
         return res.end(JSON.stringify(out, null, 2));
-      } catch (e) { res.writeHead(400); return res.end('erro: ' + e.message); }
+      } catch (e) { res.writeHead(400, { 'Content-Type': 'application/json' }); return res.end(JSON.stringify({ error: e.message })); }
     }
     if (u.pathname.startsWith('/schedules')) {
       if (!isLocal(req)) { res.writeHead(403); return res.end(); }
