@@ -315,6 +315,8 @@ const BOTS_FILE = path.join(DATA_DIR, 'bots.json');
 const BOTS_DIR = path.join(DATA_DIR, 'bots');
 const BOT_AVATAR_VIDEOS_DIR = env.BOT_AVATAR_VIDEOS_DIR || path.join(DATA_DIR, 'bot-avatars-animated');
 const BOT_AVATAR_VIDEO_ID_RE = /^[a-z0-9_-]{1,64}(?![\s\S])/;
+const BOT_AVATAR_VIDEO_STATES = ['idle', 'thinking', 'writing', 'delegating'];
+const BOT_AVATAR_VIDEO_STATE_SET = new Set(BOT_AVATAR_VIDEO_STATES);
 const DEFAULT_BOT = 'default';
 const BOT_FIELDS = ['name', 'emoji', 'avatar', 'color', 'description', 'instructions', 'provider', 'model', 'effort', 'agyModel', 'agyEffort', 'ocModel', 'cpModel', 'olModel', 'dsModel', 'memory', 'approvalMode', 'allowRules', 'blockRules', 'policyEnforce', 'sandboxed', 'autoTier', 'autoProvider'];
 const APPROVAL_MODES = ['ask', 'auto', 'when_asked', 'handoff', 'never'];
@@ -347,10 +349,9 @@ function botAutoMode(k, v) {
   if (v === false || v === 'off') return 'off';
   throw new Error(k + ' inválido: use "on", "off" ou "" (herdar)');
 }
-function getBotAvatarVideoInfo(botId) {
-  if (typeof botId !== 'string' || !BOT_AVATAR_VIDEO_ID_RE.test(botId)) return null;
+function statBotAvatarVideoFile(fileName) {
   const baseDir = path.resolve(BOT_AVATAR_VIDEOS_DIR);
-  const filePath = path.resolve(baseDir, botId + '.mp4');
+  const filePath = path.resolve(baseDir, fileName);
   if (path.dirname(filePath) !== baseDir) return null;
   let st;
   try {
@@ -362,9 +363,56 @@ function getBotAvatarVideoInfo(botId) {
   const size = st.size;
   const mtimeMs = st.mtimeMs;
   const ver = Math.floor(mtimeMs);
-  const etag = '"' + size + '-' + ver + '"';
-  const url = '/bots/' + encodeURIComponent(botId) + '/avatar-video?v=' + ver;
-  return { filePath, size, mtimeMs, etag, url };
+  const etag = '"' + fileName + '-' + size + '-' + ver + '"';
+  return { fileName, filePath, size, mtimeMs, ver, etag };
+}
+function getBotAvatarVideoInfo(botId, state) {
+  if (typeof botId !== 'string' || !BOT_AVATAR_VIDEO_ID_RE.test(botId)) return null;
+  const reqState = (state === undefined || state === null || state === '') ? 'idle' : state;
+  if (typeof reqState !== 'string' || !BOT_AVATAR_VIDEO_STATE_SET.has(reqState)) return null;
+  let info = null;
+  let resolvedState = 'idle';
+  let fallback = false;
+  if (reqState === 'idle') {
+    info = statBotAvatarVideoFile(botId + '-idle.mp4') || statBotAvatarVideoFile(botId + '.mp4');
+  } else {
+    info = statBotAvatarVideoFile(botId + '-' + reqState + '.mp4');
+    if (info) {
+      resolvedState = reqState;
+    } else {
+      info = statBotAvatarVideoFile(botId + '.mp4') || statBotAvatarVideoFile(botId + '-idle.mp4');
+      if (info) {
+        resolvedState = 'idle';
+        fallback = true;
+      }
+    }
+  }
+  if (!info) return null;
+  const url = reqState === 'idle'
+    ? '/bots/' + encodeURIComponent(botId) + '/avatar-video?v=' + info.ver
+    : '/bots/' + encodeURIComponent(botId) + '/avatar-video?state=' + reqState + '&v=' + info.ver;
+  return { ...info, url, state: resolvedState, requestedState: reqState, fallback };
+}
+function getBotAvatarVideoMeta(botId) {
+  const avatarVideos = {};
+  if (typeof botId !== 'string' || !BOT_AVATAR_VIDEO_ID_RE.test(botId)) {
+    return { avatarVideo: null, avatarVideos };
+  }
+  const encodedId = encodeURIComponent(botId);
+  const idleInfo = statBotAvatarVideoFile(botId + '-idle.mp4') || statBotAvatarVideoFile(botId + '.mp4');
+  let avatarVideo = null;
+  if (idleInfo) {
+    avatarVideo = '/bots/' + encodedId + '/avatar-video?v=' + idleInfo.ver;
+    avatarVideos.idle = '/bots/' + encodedId + '/avatar-video?state=idle&v=' + idleInfo.ver;
+  }
+  for (const st of BOT_AVATAR_VIDEO_STATES) {
+    if (st === 'idle') continue;
+    const info = statBotAvatarVideoFile(botId + '-' + st + '.mp4');
+    if (info) {
+      avatarVideos[st] = '/bots/' + encodedId + '/avatar-video?state=' + st + '&v=' + info.ver;
+    }
+  }
+  return { avatarVideo, avatarVideos };
 }
 function etagMatches(ifNoneMatch, currentEtag) {
   const raw = String(ifNoneMatch || '').trim();
@@ -428,7 +476,7 @@ function streamFileRange(filePath, rangeOpts, res) {
   });
   stream.pipe(res);
 }
-function serveBotAvatarVideo(req, res, id) {
+function serveBotAvatarVideo(req, res, id, u) {
   const isHead = req.method === 'HEAD';
   const sendErr = (code, msg) => {
     const body = JSON.stringify({ error: msg });
@@ -446,10 +494,23 @@ function serveBotAvatarVideo(req, res, id) {
   if (typeof id !== 'string' || !BOT_AVATAR_VIDEO_ID_RE.test(id)) {
     return sendErr(400, 'id inválido');
   }
+  const urlObj = u || new URL(req.url, 'http://localhost');
+  const rawStates = urlObj.searchParams.getAll('state');
+  if (rawStates.length > 1) {
+    return sendErr(400, 'estado inválido');
+  }
+  const rawState = rawStates.length === 1 ? rawStates[0] : '';
+  let requestedState = 'idle';
+  if (rawState !== '') {
+    if (!BOT_AVATAR_VIDEO_STATE_SET.has(rawState)) {
+      return sendErr(400, 'estado inválido');
+    }
+    requestedState = rawState;
+  }
   if (!Object.prototype.hasOwnProperty.call(bots, id)) {
     return sendErr(404, 'avatar animado não encontrado');
   }
-  const info = getBotAvatarVideoInfo(id);
+  const info = getBotAvatarVideoInfo(id, requestedState);
   if (!info) {
     return sendErr(404, 'avatar animado não encontrado');
   }
@@ -457,6 +518,7 @@ function serveBotAvatarVideo(req, res, id) {
     'Accept-Ranges': 'bytes',
     'Cache-Control': 'private, max-age=86400',
     ETag: info.etag,
+    'X-Avatar-State': info.state,
     'X-Content-Type-Options': 'nosniff',
   };
   if (etagMatches(req.headers['if-none-match'], info.etag)) {
@@ -493,8 +555,8 @@ function serveBotAvatarVideo(req, res, id) {
   return streamFileRange(info.filePath, null, res);
 }
 const botView = (b) => {
-  const av = b && b.id ? getBotAvatarVideoInfo(b.id) : null;
-  return { ...b, autoTier: b.autoTier || '', autoProvider: b.autoProvider || '', avatarVideo: av ? av.url : null };
+  const av = b && b.id ? getBotAvatarVideoMeta(b.id) : { avatarVideo: null, avatarVideos: {} };
+  return { ...b, autoTier: b.autoTier || '', autoProvider: b.autoProvider || '', avatarVideo: av.avatarVideo, avatarVideos: av.avatarVideos };
 };
 function botPatch(b, body, via) {
   const autoModes = {};
@@ -16875,7 +16937,7 @@ async function handleAdmin(req, res, u, raw) {
       }
       if (!b && m === 'POST') return send(200, botView(createBot(body)));
       if (b && c2 === 'avatar-video' && !parts[3] && (m === 'GET' || m === 'HEAD')) {
-        return serveBotAvatarVideo(req, res, b);
+        return serveBotAvatarVideo(req, res, b, u);
       }
       const bt = bots[b];
       if (!bt) return send(404, { error: 'bot não encontrado' });
@@ -17595,15 +17657,15 @@ const server = http.createServer((req, res) => {
       if (segs.length === 4 && segs[3] === 'avatar-video' && (req.method === 'GET' || req.method === 'HEAD')) {
         let decodedId = '';
         try { decodedId = decodeURIComponent(segs[2] || ''); } catch { decodedId = ''; }
-        return serveBotAvatarVideo(req, res, decodedId);
+        return serveBotAvatarVideo(req, res, decodedId, u);
       }
       try {
         const id = segs[2];
         const sub = segs[3];
         let out;
         if (!id && req.method === 'GET') out = Object.values(bots).map((x) => {
-          const av = getBotAvatarVideoInfo(x.id);
-          return { id: x.id, name: x.name, emoji: x.emoji, description: x.description || '', instructions: x.instructions || '', autoTier: x.autoTier || '', autoProvider: x.autoProvider || '', avatarVideo: av ? av.url : null };
+          const av = getBotAvatarVideoMeta(x.id);
+          return { id: x.id, name: x.name, emoji: x.emoji, description: x.description || '', instructions: x.instructions || '', autoTier: x.autoTier || '', autoProvider: x.autoProvider || '', avatarVideo: av.avatarVideo, avatarVideos: av.avatarVideos };
         });
         else if (!id && req.method === 'POST') {
           let body;
