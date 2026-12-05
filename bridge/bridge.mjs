@@ -848,7 +848,7 @@ function systemPrompt(chatId, bot, providerHint = 'claude', project = null) {
       ? 'LIGAÇÃO COM IA: para ligar (voz real no WhatsApp, conversa via Gemini Live) use curl -s -X POST http://127.0.0.1:' + PORT + '/calls/ai -H "Content-Type: application/json" -d \'{"to":"5511984691018","purpose":"motivo da ligação e o que falar","chatId":"' + chatId + '","bot":"' + (bot || botOf(chats[chatId])).id + '"}\' (opcionais: "voice", "maxMinutes", "wait"). Ligar para terceiros SÓ com pedido explícito do usuário (mesma regra do /send); para o próprio usuário é sempre permitido — inclusive em agendamentos (ex.: "me ligue amanhã às 8h para lembrar X"). Listar: curl -s http://127.0.0.1:' + PORT + '/calls/ai   Encerrar: curl -s -X DELETE http://127.0.0.1:' + PORT + '/calls/ai/ID'
       : 'LIGAÇÃO COM IA (somente para o próprio usuário no número compartilhado): curl -s -X POST http://127.0.0.1:' + PORT + '/calls/ai -H "Content-Type: application/json" -d \'{"to":"<numero_do_usuario>","purpose":"motivo da ligação e o que falar","chatId":"' + chatId + '"}\' (ligações para terceiros estão bloqueadas).',
     canThirdParty
-      ? 'RASCUNHOS ASSISTIDOS (Drafts — enviar depois ou revisar antes de mandar): para preparar uma mensagem de WhatsApp ou e-mail para o usuário revisar/agendar em vez de enviar na hora: curl -s -X POST http://127.0.0.1:' + PORT + '/drafts -H "Content-Type: application/json" -d \'{"channel":"whatsapp","to":"5511999998888","body":"texto","scheduledAt":""}\' (channel: whatsapp ou email; email aceita subject).'
+      ? 'RASCUNHOS ASSISTIDOS (Drafts / Action Inbox): SEMPRE que for mostrar uma PRÉVIA de mensagem para terceiros (WhatsApp ou e-mail) para o usuário aprovar antes do envio, NÃO escreva a prévia solta no chat: grave-a como rascunho, que vai para a Action Inbox com o botão "Aprovar & Disparar" (envio real em 1 toque, sem duplicar) e notifica o celular: curl -s -X POST http://127.0.0.1:' + PORT + '/drafts -H "Content-Type: application/json" -d \'{"channel":"whatsapp","to":"5511999998888","body":"texto","chatId":"' + chatId + '","bot":"' + (bot || botOf(chats[chatId])).id + '","note":"contexto curto","scheduledAt":""}\' (channel: whatsapp ou email; email aceita subject). Depois diga ao usuário o destinatário, um resumo e o id do rascunho; NÃO envie você mesmo pelo /send (a aprovação dispara o envio). Para descartar: POST /drafts/ID/cancel. Use /send direto só quando o usuário pedir envio imediato sem prévia.'
       : 'RASCUNHOS ASSISTIDOS (Drafts): curl -s -X POST http://127.0.0.1:' + PORT + '/drafts -H "Content-Type: application/json" -d \'{"channel":"email","to":"destino@exemplo.com","subject":"assunto","body":"texto","scheduledAt":""}\' (rascunhos de WhatsApp para terceiros estão bloqueados no número compartilhado).',
     isClaude
       ? 'Ao instalar servidores MCP, use sempre o escopo de usuário (claude mcp add -s user ...) para que fiquem disponíveis em todas as conversas. Cada mensagem do WhatsApp abre um processo novo do Claude Code, então MCPs novos ou reconfigurados já valem na PRÓXIMA mensagem: não é preciso reiniciar nada; avise o usuário para mandar a próxima mensagem.'
@@ -8277,7 +8277,8 @@ const PUSH_FILE = path.join(DATA_DIR, 'push.json');
 let pushStore = Object.assign({ vapid: null, subscriptions: [], panelPushUrl: '' }, loadState('push', PUSH_FILE, {}));
 const savePushStore = () => saveState('push', PUSH_FILE, pushStore, 0o600);
 function notifyPush(payload) {
-  if (!pushStore.subscriptions || !pushStore.subscriptions.length) return;
+  // No early return on zero Web Push subscriptions: the panel's /api/push/dispatch also mirrors the
+  // notification to ntfy (iPhone WebApp deep link via the "Abrir Agent" Shortcut), which has no subscription.
   const target = pushStore.panelPushUrl || env.PANEL_INTERNAL_URL || '';
   if (!target || !ADMIN_TOKEN) return;
   fetch(target.replace(/\/+(?![\s\S])/, '') + '/api/push/dispatch', {
@@ -10068,6 +10069,30 @@ const DRAFTS_FILE = path.join(DATA_DIR, 'drafts.json');
 let drafts = loadState('drafts', DRAFTS_FILE, []);
 const saveDrafts = () => saveState('drafts', DRAFTS_FILE, drafts);
 const draftSending = new Set();
+const DRAFT_LOG_MAX = 30;
+// Appends an entry to the draft's own send/decision log (shown in the Action Inbox).
+function draftLog(d, event, extra = {}) {
+  if (!Array.isArray(d.log)) d.log = [];
+  d.log.push({ at: new Date().toISOString(), event, ...extra });
+  if (d.log.length > DRAFT_LOG_MAX) d.log = d.log.slice(-DRAFT_LOG_MAX);
+}
+function draftInboxPath(id) {
+  return '/#/inbox?draft=' + encodeURIComponent(String(id || ''));
+}
+// Boot recovery: a draft left in 'sending' means the process died mid-send. We cannot know whether the
+// message went out, so it never auto-resends: it becomes an 'error' flagged uncertain and the approval
+// endpoint requires confirmResend:true (prevents duplicated messages to third parties).
+let draftsRecovered = false;
+for (const d of drafts) {
+  if (d && d.status === 'sending') {
+    d.status = 'error';
+    d.uncertain = true;
+    d.error = 'envio interrompido (a ponte reiniciou durante o envio); confira se a mensagem chegou antes de reenviar';
+    draftLog(d, 'interrupted');
+    draftsRecovered = true;
+  }
+}
+if (draftsRecovered) saveDrafts();
 function formatDecisionDate(iso) {
   try {
     const dt = new Date(iso);
@@ -10110,17 +10135,22 @@ function createDraft(b, via = 'agent') {
     bot: b.bot && bots[b.bot] ? b.bot : DEFAULT_BOT,
     chatId: String(b.chatId || ''),
     note: String(b.note || '').trim().slice(0, 300),
+    kind: ['third-party', 'self', 'call-summary', 'other'].includes(String(b.kind || '')) ? String(b.kind) : 'third-party',
+    source: String(b.source || via || '').slice(0, 60),
     status: scheduledAt ? 'scheduled' : 'draft',
     scheduledAt,
     created: now,
     updated: now,
+    log: [],
   };
+  draftLog(d, 'created', { via });
   drafts.push(d);
   drafts = drafts.slice(-200);
   saveDrafts();
   audit({ action: 'draft-create', id: d.id, channel, to, status: d.status, via });
-  notifyPush({ title: 'Novo rascunho (' + channel + ')', body: 'Para ' + to + ': ' + body.slice(0, 120), tag: 'draft-' + d.id, url: '/#/inbox' });
-  webGlobalEmit({ type: 'draft', id: d.id, channel, to, body: cleanPushPreview(body, 160), tag: 'draft-' + d.id, url: '/#/inbox' });
+  // Push (Web Push + ntfy mirror in the panel): deep link straight to this draft in the Action Inbox.
+  notifyPush({ title: 'Aprovar envio (' + (channel === 'email' ? 'e-mail' : 'WhatsApp') + ')', body: 'Para ' + to + ': ' + cleanPushPreview(body, 120), tag: 'draft-' + d.id, url: draftInboxPath(d.id), chatId: d.chatId, kind: 'draft', draftId: d.id });
+  webGlobalEmit({ type: 'draft', id: d.id, channel, to, body: cleanPushPreview(body, 160), status: d.status, tag: 'draft-' + d.id, url: draftInboxPath(d.id) });
   const chLabel = channel === 'email' ? 'E-mail' : 'WhatsApp';
   const draftLines = [
     '📝 *Rascunho aguardando decisão*',
@@ -10130,13 +10160,16 @@ function createDraft(b, via = 'agent') {
   if (d.channel === 'email' && d.subject) draftLines.push('• *Assunto:* ' + d.subject);
   if (d.status === 'scheduled' && d.scheduledAt) draftLines.push('• *Agendado para:* ' + formatDecisionDate(d.scheduledAt));
   draftLines.push('• *Prévia:* ' + cleanPushPreview(d.body, 220));
-  notifyDecisionWhatsApp(draftLines.join('\n'), { panelPath: '/#/inbox' }).catch(() => {});
+  notifyDecisionWhatsApp(draftLines.join('\n'), { panelPath: draftInboxPath(d.id) }).catch(() => {});
   return d;
 }
 function patchDraft(id, b, via = 'panel') {
   const d = drafts.find((x) => x.id === id);
   if (!d) throw new Error('rascunho não encontrado');
   if (d.status === 'sent') throw new Error('rascunho já foi enviado');
+  if (d.status === 'sending' || draftSending.has(d.id)) throw new Error('rascunho em envio; aguarde');
+  if (d.status === 'cancelled' && !b.reopen) throw new Error('rascunho cancelado');
+  if (b.reopen && d.status === 'cancelled') { d.status = 'draft'; draftLog(d, 'reopened', { via }); }
   if ('to' in b && String(b.to || '').trim()) d.to = String(b.to).trim().slice(0, 200);
   if ('subject' in b) d.subject = String(b.subject || '').trim().slice(0, 200);
   if ('body' in b && String(b.body || '').trim()) d.body = String(b.body).trim().slice(0, 20000);
@@ -10151,8 +10184,27 @@ function patchDraft(id, b, via = 'panel') {
     }
   }
   d.updated = new Date().toISOString();
+  draftLog(d, 'edited', { via });
   saveDrafts();
   audit({ action: 'draft-update', id: d.id, status: d.status, via });
+  webGlobalEmit({ type: 'draft', id: d.id, channel: d.channel, to: d.to, status: d.status, tag: 'draft-' + d.id, url: draftInboxPath(d.id) });
+  return d;
+}
+// Discards a draft without deleting it (keeps the decision in the log/history).
+function cancelDraft(id, b = {}, via = 'panel') {
+  const d = drafts.find((x) => x.id === id);
+  if (!d) throw new Error('rascunho não encontrado');
+  if (d.status === 'sent') throw new Error('rascunho já foi enviado');
+  if (d.status === 'sending' || draftSending.has(d.id)) throw new Error('rascunho em envio; aguarde');
+  if (d.status !== 'cancelled') {
+    d.status = 'cancelled';
+    d.cancelledAt = new Date().toISOString();
+    d.updated = d.cancelledAt;
+    draftLog(d, 'cancelled', { via, reason: String(b.reason || '').slice(0, 200) });
+    saveDrafts();
+    audit({ action: 'draft-cancel', id: d.id, via });
+    webGlobalEmit({ type: 'draft', id: d.id, channel: d.channel, to: d.to, status: d.status, tag: 'draft-' + d.id, url: draftInboxPath(d.id) });
+  }
   return d;
 }
 function deleteDraft(id, via = 'panel') {
@@ -10163,15 +10215,43 @@ function deleteDraft(id, via = 'panel') {
   audit({ action: 'draft-delete', id, via });
   return { deleted: id };
 }
-async function sendDraft(id, via = 'panel') {
+function draftError(message, status, extra) {
+  const err = new Error(message);
+  err.status = status;
+  if (extra) err.extra = extra;
+  return err;
+}
+// Sends a draft exactly once. Idempotency guarantees:
+// - an already 'sent' draft is never sent again (returns it with alreadySent:true);
+// - concurrent calls share the in-memory lock + persisted 'sending' status (409 'in_progress');
+// - a draft interrupted mid-send (uncertain) needs opts.confirmResend === true;
+// - opts.idempotencyKey replays the stored result when the same key is reused.
+async function sendDraft(id, via = 'panel', opts = {}) {
   const d = drafts.find((x) => x.id === id);
-  if (!d) throw new Error('rascunho não encontrado');
-  if (d.status === 'sent') return d;
-  if (draftSending.has(d.id)) throw new Error('envio já em andamento');
+  if (!d) throw draftError('rascunho não encontrado', 404);
+  const key = String(opts.idempotencyKey || '').trim().slice(0, 120);
+  if (d.status === 'sent') {
+    draftLog(d, 'duplicate-blocked', { via, key: key || undefined });
+    saveDrafts();
+    return { ...d, alreadySent: true };
+  }
+  if (d.status === 'cancelled') throw draftError('rascunho cancelado; reabra antes de enviar', 409, { code: 'cancelled' });
+  if (d.status === 'sending' || draftSending.has(d.id)) throw draftError('envio já em andamento', 409, { code: 'in_progress', draft: d });
+  if (d.uncertain && opts.confirmResend !== true) {
+    throw draftError('o envio anterior foi interrompido e pode ter chegado; confirme o reenvio (confirmResend: true)', 409, { code: 'uncertain', draft: d });
+  }
   draftSending.add(d.id);
+  d.status = 'sending';
+  d.attempts = (Number(d.attempts) || 0) + 1;
+  if (key) d.idempotencyKey = key;
+  d.updated = new Date().toISOString();
+  draftLog(d, 'sending', { via, attempt: d.attempts });
+  saveDrafts();
+  let delivery = {};
   try {
     if (d.channel === 'whatsapp') {
-      await sendMessage({ to: d.to, text: d.body });
+      const r = await sendMessage({ to: d.to, text: d.body });
+      delivery = { chatId: (r && r.chatId) || '' };
     } else {
       const bin = d.from === 'gmail' ? path.join(env.HOME || '/tmp', 'bin', 'gmail.py') : path.join(env.HOME || '/tmp', 'bin', 'agentmail');
       if (fs.existsSync(bin)) {
@@ -10180,6 +10260,7 @@ async function sendDraft(id, via = 'panel') {
           : ['send', '--to', d.to, '--subject', d.subject || '(sem assunto)', '--text', d.body];
         const r = await execCmd(bin, args, 30000);
         if (r.code !== 0) throw new Error((r.err || r.out || 'falha ao enviar e-mail').slice(0, 300));
+        delivery = { via: d.from === 'gmail' ? 'gmail.py' : 'agentmail-cli' };
       } else {
         const amKey = env.AGENTMAIL_API_KEY || (secrets.agentmail_api_key && secrets.agentmail_api_key.value) || '';
         const amInbox = env.AGENTMAIL_INBOX || (secrets.agentmail_inbox && secrets.agentmail_inbox.value) || '';
@@ -10194,6 +10275,8 @@ async function sendDraft(id, via = 'panel') {
             const errTxt = await r.text().catch(() => '');
             throw new Error('AgentMail HTTP ' + r.status + (errTxt ? ': ' + errTxt.slice(0, 200) : ''));
           }
+          const j = await r.json().catch(() => ({}));
+          delivery = { via: 'agentmail-api', messageId: String((j && (j.message_id || j.messageId || j.id)) || '') };
         } else {
           throw new Error('Envio de e-mail não configurado (configure AGENTMAIL_API_KEY + AGENTMAIL_INBOX ou instale ~/bin/gmail.py)');
         }
@@ -10201,16 +10284,23 @@ async function sendDraft(id, via = 'panel') {
     }
     d.status = 'sent';
     d.sentAt = new Date().toISOString();
+    d.sentVia = via;
     d.updated = d.sentAt;
+    if (delivery && Object.keys(delivery).length) d.delivery = delivery;
     delete d.error;
+    delete d.uncertain;
+    draftLog(d, 'sent', { via, ...(delivery || {}) });
     saveDrafts();
     audit({ action: 'draft-send', id: d.id, channel: d.channel, to: d.to, via });
+    webGlobalEmit({ type: 'draft', id: d.id, channel: d.channel, to: d.to, status: d.status, tag: 'draft-' + d.id, url: draftInboxPath(d.id) });
     return d;
   } catch (e) {
     d.status = 'error';
     d.error = e.message;
     d.updated = new Date().toISOString();
+    draftLog(d, 'error', { via, error: String(e.message || '').slice(0, 300) });
     saveDrafts();
+    webGlobalEmit({ type: 'draft', id: d.id, channel: d.channel, to: d.to, status: d.status, error: cleanPushPreview(e.message, 160), tag: 'draft-' + d.id, url: draftInboxPath(d.id) });
     audit({ action: 'draft-error', id: d.id, error: e.message });
     const chLabel = d.channel === 'email' ? 'E-mail' : 'WhatsApp';
     const errLines = [
@@ -10221,11 +10311,35 @@ async function sendDraft(id, via = 'panel') {
     if (d.channel === 'email' && d.subject) errLines.push('• *Assunto:* ' + d.subject);
     errLines.push('• *Erro:* ' + cleanPushPreview(e.message, 220));
     errLines.push('_Revise ou tente reenviar na Central de Decisões._');
-    notifyDecisionWhatsApp(errLines.join('\n'), { panelPath: '/#/inbox' }).catch(() => {});
+    notifyDecisionWhatsApp(errLines.join('\n'), { panelPath: draftInboxPath(d.id) }).catch(() => {});
+    notifyPush({ title: 'Falha ao enviar rascunho', body: 'Para ' + d.to + ': ' + cleanPushPreview(e.message, 120), tag: 'draft-' + d.id, url: draftInboxPath(d.id), kind: 'draft', draftId: d.id });
     throw e;
   } finally {
     draftSending.delete(d.id);
   }
+}
+// 'Aprovar & Disparar': optional last-second edits (to/subject/body) + immediate send, idempotent.
+// Body: { idempotencyKey?, confirmResend?, to?, subject?, body? }
+async function approveDraft(id, b = {}, via = 'panel') {
+  const d = drafts.find((x) => x.id === id);
+  if (!d) throw draftError('rascunho não encontrado', 404);
+  const key = String(b.idempotencyKey || '').trim().slice(0, 120);
+  if (d.status === 'sent') {
+    draftLog(d, 'duplicate-blocked', { via, key: key || undefined });
+    saveDrafts();
+    return { ...d, alreadySent: true };
+  }
+  if (d.status === 'sending' || draftSending.has(d.id)) throw draftError('envio já em andamento', 409, { code: 'in_progress', draft: d });
+  const edits = {};
+  for (const k of ['to', 'subject', 'body']) if (k in b && String(b[k] || '').trim()) edits[k] = b[k];
+  if (Object.keys(edits).length) patchDraft(id, edits, via);
+  if (d.scheduledAt) { d.scheduledAt = ''; }
+  d.approvedAt = new Date().toISOString();
+  d.approvedVia = via;
+  draftLog(d, 'approved', { via });
+  saveDrafts();
+  audit({ action: 'draft-approve', id: d.id, channel: d.channel, to: d.to, via });
+  return sendDraft(id, via, { idempotencyKey: key, confirmResend: b.confirmResend === true });
 }
 
 // ---------- Global Unified Search (chats, tickets, pages, skills, bots, artifacts, memory, Obsidian, ai-memory) ----------
@@ -10377,7 +10491,7 @@ async function globalSearch(rawQ, limit = 30) {
 function actionInbox() {
   const pendingPrompts = [...prompts.values()].filter((p) => p.status === 'pending' && p.kind !== 'nudge').map(promptView);
   const pendingNudges = [...prompts.values()].filter((p) => p.status === 'pending' && p.kind === 'nudge').map(promptView);
-  const activeDrafts = drafts.filter((d) => d.status === 'draft' || d.status === 'scheduled' || d.status === 'error').slice().reverse();
+  const activeDrafts = drafts.filter((d) => d.status === 'draft' || d.status === 'scheduled' || d.status === 'error' || d.status === 'sending').slice().reverse();
   const reviewTickets = tickets.filter((t) => t.status === 'review' || t.status === 'blocked' || t.interrupted).map(ticketView);
   const waitingWorkflows = workflowRuns.filter((r) => r.status === 'waiting_approval').slice(-20).reverse();
   const total = pendingPrompts.length + pendingNudges.length + activeDrafts.length + reviewTickets.length + waitingWorkflows.length;
@@ -15996,7 +16110,13 @@ async function handleAdmin(req, res, u, raw) {
       if (!b && m === 'POST') return send(200, createDraft(body, 'panel'));
       if (b && !c2 && m === 'PATCH') return send(200, patchDraft(b, body, 'panel'));
       if (b && !c2 && m === 'DELETE') return send(200, deleteDraft(b, 'panel'));
-      if (b && c2 === 'send' && m === 'POST') return send(200, await sendDraft(b, 'panel'));
+      if (b && !c2 && m === 'GET') {
+        const d = drafts.find((x) => x.id === b);
+        return d ? send(200, d) : send(404, { error: 'rascunho não encontrado' });
+      }
+      if (b && c2 === 'send' && m === 'POST') return send(200, await sendDraft(b, 'panel', { idempotencyKey: body.idempotencyKey || req.headers['idempotency-key'] || '', confirmResend: body.confirmResend === true }));
+      if (b && c2 === 'approve' && m === 'POST') return send(200, await approveDraft(b, { ...body, idempotencyKey: body.idempotencyKey || req.headers['idempotency-key'] || '' }, 'panel'));
+      if (b && c2 === 'cancel' && m === 'POST') return send(200, cancelDraft(b, body, 'panel'));
     }
     if (a === 'shortcuts') {
       if (b === 'config' && m === 'GET') {
@@ -16112,7 +16232,10 @@ const server = http.createServer((req, res) => {
         const id = decodeURIComponent(u.pathname.split('/')[2] || '');
         const b = raw.length ? JSON.parse(raw.toString('utf8') || '{}') : {};
         let out;
+        const sub = decodeURIComponent(u.pathname.split('/')[3] || '');
         if (!id && req.method === 'GET') out = drafts.slice().reverse();
+        else if (id && !sub && req.method === 'GET') { out = drafts.find((x) => x.id === id); if (!out) throw new Error('rascunho não encontrado'); }
+        else if (id && sub === 'cancel' && req.method === 'POST') out = cancelDraft(id, b, 'agent');
         else if (!id && req.method === 'POST') out = createDraft(b, 'agent');
         else if (id && req.method === 'PATCH') out = patchDraft(id, b, 'agent');
         else if (id && req.method === 'DELETE') out = deleteDraft(id, 'agent');
