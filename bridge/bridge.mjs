@@ -15804,6 +15804,213 @@ function readAudit(n) {
   } catch { return []; }
 }
 
+// ---------- Onda 2 / 0cb331 — semáforo de confiabilidade (GET /admin/reliability) ----------
+// Agrega alertas de 3 categorias sem fazer chamadas externas (só estado em memória + leituras locais baratas):
+//   quiet    -> rotinas silenciosas (quiet/nudge) com erro recente ou falhas consecutivas
+//   provider -> failover recente (audit.log) ou janela de uso do provedor perto/acima do limite (usageCache)
+//   token    -> credenciais com validade conhecida (registro credential-expiry.json + refresh tokens do rclone em modo Testando)
+// Resultado em cache curto (RELIABILITY_CACHE_MS, padrão 45 s); silenciar (snooze) por alerta fica em reliability_snooze.
+const RELIABILITY_CACHE_MS = Math.max(0, Number(env.RELIABILITY_CACHE_MS ?? 45000) || 0);
+const RELIABILITY_QUIET_WINDOW_MS = (Number(env.RELIABILITY_QUIET_WINDOW_H) || 48) * 3600000;
+const RELIABILITY_FAILOVER_WINDOW_MS = (Number(env.RELIABILITY_FAILOVER_WINDOW_MIN) || 60) * 60000;
+const RELIABILITY_PROVIDER_WARN_PCT = Number(env.RELIABILITY_PROVIDER_WARN_PCT) || 90;
+const RELIABILITY_TOKEN_WARN_MS = (Number(env.RELIABILITY_TOKEN_WARN_H) || 48) * 3600000;
+// Remotes do rclone cujo app OAuth está em modo Testando no Google (refresh token vale ~7 dias desde a autorização).
+const RELIABILITY_TESTING_REMOTES = String(env.RELIABILITY_TESTING_REMOTES ?? 'gphotos').split(',').map((x) => x.trim()).filter(Boolean);
+const RELIABILITY_TESTING_TTL_MS = (Number(env.RELIABILITY_TESTING_TTL_DAYS) || 7) * 86400000;
+const CREDENTIAL_EXPIRY_FILE = path.join(DATA_DIR, 'credential-expiry.json');
+const RELIABILITY_SNOOZE_FILE = path.join(DATA_DIR, 'reliability-snooze.json');
+const RELIABILITY_TOKENSEEN_FILE = path.join(DATA_DIR, 'reliability-token-seen.json');
+let reliabilitySnooze = loadState('reliability_snooze', RELIABILITY_SNOOZE_FILE, {});
+let reliabilityTokenSeen = loadState('reliability_token_seen', RELIABILITY_TOKENSEEN_FILE, {});
+let reliabilityCache = null; // { t, alerts }
+const reliabilityInvalidate = () => { reliabilityCache = null; };
+
+function relAgo(ms) {
+  const d = Math.abs(ms);
+  if (d < 60000) return 'menos de 1 min';
+  if (d < 3600000) return Math.round(d / 60000) + ' min';
+  if (d < 172800000) return Math.round(d / 3600000) + 'h';
+  return Math.round(d / 86400000) + ' dias';
+}
+
+// Lê só o fim do audit.log (evita varrer o arquivo inteiro a cada polling).
+function readAuditTail(maxBytes = 262144) {
+  try {
+    const st = fs.statSync(AUDIT_FILE);
+    const start = Math.max(0, st.size - maxBytes);
+    const fd = fs.openSync(AUDIT_FILE, 'r');
+    const buf = Buffer.alloc(st.size - start);
+    fs.readSync(fd, buf, 0, buf.length, start);
+    fs.closeSync(fd);
+    const lines = buf.toString('utf8').split('\n');
+    if (start > 0) lines.shift();
+    return lines.filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+  } catch { return []; }
+}
+
+function reliabilityQuietAlerts(now) {
+  const out = [];
+  const FINAL = new Set(['ok', 'quiet', 'error', 'skipped', 'stopped', 'budget_paused']);
+  for (const s of schedules) {
+    if (!(s.quiet || s.nudge) || s.paused) continue;
+    const runs = (routineRuns[s.id] || []).filter((r) => FINAL.has(r.status));
+    let n = 0;
+    for (let i = runs.length - 1; i >= 0 && runs[i].status === 'error'; i--) n++;
+    if (!n) continue;
+    const last = runs[runs.length - 1];
+    const lastAt = Date.parse(last.done || last.at || '') || 0;
+    if (!lastAt || now - lastAt > RELIABILITY_QUIET_WINDOW_MS) continue;
+    const first = runs[runs.length - n];
+    const name = String(s.description || s.id).slice(0, 60);
+    const errText = String(last.text || '').trim();
+    out.push({
+      id: 'quiet:' + s.id, category: 'quiet', severity: n >= 2 ? 'err' : 'warn',
+      short: 'Rotina quiet "' + name + '" ' + (n >= 2 ? 'falhou ' + n + 'x seguidas' : 'falhou') + ' (última há ' + relAgo(now - lastAt) + ')',
+      title: n >= 2 ? 'Rotina quiet com falhas consecutivas' : 'Rotina quiet com erro recente',
+      detail: 'A rotina silenciosa #' + s.id + ' (' + name + (s.cron ? ', cron ' + s.cron : '') + ') falhou ' + (n >= 2 ? 'nas últimas ' + n + ' execuções' : 'na última execução') + '. Por ser quiet, o problema pode passar despercebido.',
+      log: runs.slice(-n).slice(-3).map((r) => '[' + (r.done || r.at) + '] ' + s.id + ' ' + r.trigger + ' status=error' + (r.text ? '\n' + String(r.text).slice(0, 400) : '')).join('\n') || errText.slice(0, 600),
+      action: { label: 'Abrir rotina e log', href: '/#/schedules?id=' + encodeURIComponent(s.id), type: 'open-routine', targetId: s.id },
+      secondary: { label: 'Rodar agora', type: 'run-routine', targetId: s.id, method: 'POST', endpoint: '/admin/schedules/' + encodeURIComponent(s.id) + '/run' },
+      since: new Date(Date.parse(first.done || first.at || '') || lastAt).toISOString(),
+      count: n,
+    });
+  }
+  return out;
+}
+
+function reliabilityProviderAlerts(now) {
+  const out = [];
+  // (a) failovers recentes registrados no audit.log
+  const fos = readAuditTail().filter((e) => e.action === 'provider-failover' && now - (Date.parse(e.at) || 0) <= RELIABILITY_FAILOVER_WINDOW_MS);
+  if (fos.length) {
+    const last = fos[fos.length - 1];
+    const fromL = PROVIDERS[last.from] || last.from, toL = PROVIDERS[last.to] || last.to;
+    out.push({
+      id: 'provider:failover:' + last.from, category: 'provider', severity: fos.length >= 3 ? 'err' : 'warn',
+      short: fromL + ' falhou · failover ativo para ' + toL + (fos.length > 1 ? ' (' + fos.length + 'x na última hora)' : ''),
+      title: 'Failover automático de provedor ativo',
+      detail: 'O provedor ' + fromL + ' falhou ' + fos.length + 'x nos últimos ' + Math.round(RELIABILITY_FAILOVER_WINDOW_MS / 60000) + ' min e as respostas foram desviadas para ' + toL + ' automaticamente.',
+      log: fos.slice(-5).map((e) => '[' + e.at + '] failover ' + e.from + ' -> ' + e.to + (e.bot ? ' bot=' + e.bot : '') + (e.chatId ? ' chat=' + e.chatId : '')).join('\n'),
+      action: { label: 'Trocar provedor', href: '/#/providers', type: 'switch-provider', targetId: last.from },
+      secondary: { label: 'Ver consumo', href: '/#/usage', type: 'open-usage' },
+      since: fos[0].at, count: fos.length,
+    });
+  }
+  // (b) janelas de uso já em cache (não dispara consulta externa)
+  const windows = [];
+  const cv = usageCache.claude && usageCache.claude.v;
+  if (cv && Array.isArray(cv.limits)) for (const l of cv.limits) if (typeof l.percent === 'number') windows.push({ prov: 'claude', label: 'Claude Code · ' + (l.kind === 'session' ? 'janela 5h' : l.kind.replace('weekly', 'semanal').replace('_', ' ')), percent: l.percent, resetsAt: l.resetsAt, key: l.kind, at: cv.fetchedAt });
+  const av = usageCache.agy && usageCache.agy.v;
+  if (av && Array.isArray(av.groups)) for (const g of av.groups) if (typeof g.percent === 'number') windows.push({ prov: 'antigravity', label: 'Antigravity · ' + g.label, percent: g.percent, resetsAt: g.resetsAt, key: g.label, at: av.fetchedAt });
+  for (const w of windows) {
+    if (w.percent < RELIABILITY_PROVIDER_WARN_PCT) continue;
+    const reset = Date.parse(w.resetsAt || '');
+    if (reset && reset <= now) continue; // janela já resetou; o cache só está velho
+    const full = w.percent >= 100;
+    out.push({
+      id: 'provider:limit:' + w.prov + ':' + w.key, category: 'provider', severity: full ? 'err' : 'warn',
+      short: w.label + ' em ' + Math.round(w.percent) + '%' + (full ? ' · limite atingido' : '') + (reset ? ' · reseta em ' + relAgo(reset - now) : ''),
+      title: full ? 'Limite de provedor atingido' : 'Provedor perto do limite',
+      detail: w.label + ' está em ' + Math.round(w.percent) + '% do limite' + (reset ? ' (reset ' + new Date(reset).toISOString() + ')' : '') + '. ' + (full ? 'Novas respostas dependem do failover para outro provedor.' : 'Considere trocar o provedor padrão antes de esgotar.'),
+      log: 'provider=' + w.prov + ' window=' + w.key + ' used=' + w.percent + '%' + (w.resetsAt ? ' resets_at=' + w.resetsAt : ''),
+      action: { label: 'Trocar provedor', href: '/#/providers', type: 'switch-provider', targetId: w.prov },
+      secondary: { label: 'Ver consumo', href: '/#/usage', type: 'open-usage' },
+      since: w.at || new Date(now).toISOString(),
+    });
+  }
+  return out;
+}
+
+function parseRcloneTokens() {
+  const file = env.RCLONE_CONFIG || path.join(env.HOME || '/tmp', '.config', 'rclone', 'rclone.conf');
+  let txt = '';
+  try { txt = fs.readFileSync(file, 'utf8'); } catch { return []; }
+  const out = [];
+  let cur = null;
+  for (const line of txt.split('\n')) {
+    const sec = /^\s*\[([^\]]+)\]\s*/.exec(line);
+    if (sec) { cur = { remote: sec[1].trim(), type: '' }; out.push(cur); continue; }
+    const kv = /^\s*([a-z_]+)\s*=\s*(.*)/.exec(line);
+    if (!cur || !kv) continue;
+    if (kv[1] === 'type') cur.type = kv[2].trim();
+    if (kv[1] === 'token') { try { cur.token = JSON.parse(kv[2]); } catch {} }
+  }
+  return out.filter((r) => r.token && r.token.refresh_token);
+}
+
+function reliabilityTokenAlerts(now) {
+  const creds = [];
+  // (1) registro manual: [{ id, label, expiresAt, href?, note? }]
+  const reg = readJson(CREDENTIAL_EXPIRY_FILE);
+  for (const c of Array.isArray(reg) ? reg : []) {
+    const exp = Date.parse(c && c.expiresAt || '');
+    if (!c || !c.id || !exp) continue;
+    creds.push({ id: 'token:' + c.id, label: c.label || c.id, exp, href: c.href || '/#/envs', note: c.note || '', log: 'credential=' + c.id + ' expires_at=' + new Date(exp).toISOString() + ' source=credential-expiry.json' });
+  }
+  // (2) rclone em modo Testando: a validade conta da primeira vez que vimos o refresh token atual.
+  let changed = false;
+  const seenNow = {};
+  for (const r of parseRcloneTokens()) {
+    if (!RELIABILITY_TESTING_REMOTES.includes(r.remote)) continue;
+    const h = crypto.createHash('sha256').update(String(r.token.refresh_token)).digest('hex').slice(0, 16);
+    const prev = reliabilityTokenSeen[r.remote];
+    const first = prev && prev.hash === h ? prev.firstSeen : new Date(now).toISOString();
+    if (!prev || prev.hash !== h) changed = true;
+    seenNow[r.remote] = { hash: h, firstSeen: first };
+    const exp = Date.parse(first) + RELIABILITY_TESTING_TTL_MS;
+    creds.push({ id: 'token:rclone:' + r.remote, label: 'rclone ' + r.remote + ':' + (r.type ? ' (' + r.type + ')' : ''), exp, href: '/#/computer', remote: r.remote,
+      note: 'App OAuth do Google em modo Testando: o refresh token vale ~' + Math.round(RELIABILITY_TESTING_TTL_MS / 86400000) + ' dias desde a autorização. Reautorize com: rclone config reconnect ' + r.remote + ':',
+      log: 'remote=' + r.remote + ': refresh_token_seen=' + first + ' estimated_expiry=' + new Date(exp).toISOString() + ' (testing mode)' });
+  }
+  if (changed || Object.keys(seenNow).length !== Object.keys(reliabilityTokenSeen).length) {
+    reliabilityTokenSeen = seenNow;
+    saveState('reliability_token_seen', RELIABILITY_TOKENSEEN_FILE, reliabilityTokenSeen);
+  }
+  const out = [];
+  for (const c of creds) {
+    const left = c.exp - now;
+    if (left > RELIABILITY_TOKEN_WARN_MS) continue;
+    const expired = left <= 0;
+    out.push({
+      id: c.id, category: 'token', severity: expired || left < 6 * 3600000 ? 'err' : 'warn',
+      short: 'Token "' + c.label + '" ' + (expired ? 'expirou há ' + relAgo(-left) : 'expira em ' + relAgo(left)),
+      title: expired ? 'Token/credencial expirado' : 'Token OAuth próximo de expirar',
+      detail: (c.note ? c.note + ' ' : '') + (expired ? 'Jobs que dependem dela podem estar parando em silêncio.' : 'Renove antes que os jobs que dependem dela parem em silêncio.'),
+      log: c.log,
+      action: { label: 'Renovar token', href: c.href, type: 'renew-token', targetId: c.remote ? 'rclone:' + c.remote : c.id.replace(/^token:/, '') },
+      secondary: { label: 'Abrir Cofre', href: '/#/envs', type: 'open-vault' },
+      since: new Date(c.exp).toISOString(), expiresAt: new Date(c.exp).toISOString(),
+    });
+  }
+  return out;
+}
+
+function reliabilityCollect(now = Date.now()) {
+  if (reliabilityCache && now - reliabilityCache.t < RELIABILITY_CACHE_MS) return reliabilityCache;
+  const alerts = [];
+  for (const fn of [reliabilityQuietAlerts, reliabilityProviderAlerts, reliabilityTokenAlerts]) {
+    try { alerts.push(...fn(now)); } catch (e) { log('reliability', fn.name, 'falhou', e.message); }
+  }
+  const rank = { err: 0, warn: 1 };
+  alerts.sort((a, b) => rank[a.severity] - rank[b.severity] || String(b.since).localeCompare(String(a.since)));
+  reliabilityCache = { t: now, alerts };
+  return reliabilityCache;
+}
+
+function reliabilityView(opts = {}) {
+  const now = Date.now();
+  const { t, alerts } = reliabilityCollect(now);
+  let pruned = false;
+  for (const [k, until] of Object.entries(reliabilitySnooze)) if (!(Date.parse(until) > now)) { delete reliabilitySnooze[k]; pruned = true; }
+  if (pruned) saveState('reliability_snooze', RELIABILITY_SNOOZE_FILE, reliabilitySnooze);
+  const active = alerts.filter((a) => !reliabilitySnooze[a.id]);
+  const snoozed = alerts.filter((a) => reliabilitySnooze[a.id]).map((a) => ({ id: a.id, category: a.category, until: reliabilitySnooze[a.id] }));
+  const v = { healthy: active.length === 0, severity: active.some((a) => a.severity === 'err') ? 'err' : active.length ? 'warn' : 'ok', alerts: active, snoozed, checkedAt: new Date(t).toISOString(), cacheMs: RELIABILITY_CACHE_MS };
+  if (opts.all) v.all = alerts;
+  return v;
+}
+
 async function handleAdmin(req, res, u, raw) {
   const send = (code, obj) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(obj)); };
   if (!adminAuthorized(req)) return send(ADMIN_TOKEN ? 401 : 503, { error: ADMIN_TOKEN ? 'não autorizado' : 'BRIDGE_ADMIN_TOKEN não configurado' });
@@ -16671,6 +16878,29 @@ async function handleAdmin(req, res, u, raw) {
         if (!t) return send(404, { error: 'trace não encontrado' });
         return send(200, traceDetail(t));
       }
+    }
+    if (a === 'reliability') {
+      if (!b && m === 'GET') {
+        if (u.searchParams.get('fresh') === '1') reliabilityInvalidate();
+        return send(200, reliabilityView({ all: u.searchParams.get('all') === '1' }));
+      }
+      if (b === 'snooze' && !c2 && m === 'POST') {
+        const id = String(body.id || '').trim().slice(0, 200);
+        if (!id) return send(400, { error: 'id obrigatório (id do alerta)' });
+        const hours = Math.min(Math.max(Number(body.hours ?? 6) || 6, 0.25), 168);
+        const until = new Date(Date.now() + hours * 3600000).toISOString();
+        reliabilitySnooze[id] = until;
+        saveState('reliability_snooze', RELIABILITY_SNOOZE_FILE, reliabilitySnooze);
+        audit({ action: 'reliability-snooze', id, until });
+        return send(200, { ok: true, id, until, ...reliabilityView() });
+      }
+      if (b === 'snooze' && c2 && m === 'DELETE') {
+        if (c2 === 'all') reliabilitySnooze = {};
+        else delete reliabilitySnooze[c2];
+        saveState('reliability_snooze', RELIABILITY_SNOOZE_FILE, reliabilitySnooze);
+        return send(200, { ok: true, ...reliabilityView() });
+      }
+      return send(404, { error: 'rota de reliability não encontrada' });
     }
     if (a === 'drafts') {
       if (!b && m === 'GET') return send(200, drafts.slice().reverse());
