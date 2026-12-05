@@ -2860,9 +2860,60 @@ function pickProvider(tier, current, sticky) {
   return { provider: current, reason: 'nenhum elegível (' + why.join(', ') + ')' };
 }
 
+const PROVIDER_ERROR_MAX_LEN = 500;
+const PROVIDER_EXPLAIN_RE = /\b(?:significa|indica que|acontece quando|ocorre quando|quer dizer|implemente|como tratar|como resolver|por exemplo|explica[çc][ãa]o|definition|means that|happens when)\b/i;
+const PROVIDER_ERROR_RULES = [
+  { kind: 'blocked_by_filters', re: /\bblocked by\b[^\n]{0,80}\bfilters?\b/i },
+  { kind: 'usage_credits', re: /\brequires usage credits\b/i },
+  { kind: 'usage_limit', re: /\byou(?:'ve| have) (?:hit|reached|exceeded) (?:your )?(?:usage|rate|5-hour|daily|weekly|monthly) limit\b/i },
+  { kind: 'usage_limit', re: /\b(?:free )?usage limit\b[^\n]{0,40}\b(?:reached|exceeded|hit|exhausted|resets?|try again|retry|wait)\b/i },
+  { kind: 'usage_limit', re: /\b(?:hit|reached|exceeded|out of)\b[^\n]{0,30}\b(?:free )?usage limit\b/i },
+  { kind: 'rate_limit', re: /\brate limit\b[^\n]{0,40}\b(?:exceeded|reached|hit|exhausted|try again|retry|wait|resets?|please)\b/i },
+  { kind: 'rate_limit', re: /\b(?:hit|reached|exceeded|too many requests|429)\b[^\n]{0,30}\brate limit\b/i },
+  { kind: 'quota_exceeded', re: /\bquota exceeded\b/i },
+  { kind: 'overloaded', re: /\boverloaded_error\b|\b(?:api|server|service|model|system|capacity|currently|temporarily|529|503)\b[^\n]{0,30}\boverloaded\b|\boverloaded\b[^\n]{0,40}\b(?:try again|retry|later|error|unavailable|please)\b/i },
+];
+const PROVIDER_BARE_ERROR_RE = /^(?:(?:api\s+)?error(?:\s*\d{3})?[:\-\s]+|(?:http\s*)?(?:429|503|529)[:\-\s]+)?(rate limit|usage limit|quota exceeded|overloaded)(?:\s+error)?[.!\s]*(?![\s\S])/i;
+
+// Detecta respostas de provedor que terminaram como "done" mas cujo texto é na verdade bloqueio de filtro,
+// falta de créditos, limite de uso/taxa, cota excedida ou sobrecarga (evita entregar erro bruto e aciona failover).
+function detectProviderErrorResponse(text) {
+  const clean = String(text || '').trim();
+  if (!clean || clean.length > PROVIDER_ERROR_MAX_LEN) return '';
+  if (clean.includes('```')) return '';
+  const nonEmptyLines = clean.split(/\r?\n/).filter((l) => l.trim()).length;
+  if (nonEmptyLines > 4) return '';
+  if (PROVIDER_EXPLAIN_RE.test(clean)) return '';
+  const bare = clean.match(PROVIDER_BARE_ERROR_RE);
+  if (bare) return bare[1].toLowerCase().replace(/\s+/g, '_');
+  for (const rule of PROVIDER_ERROR_RULES) {
+    if (rule.re.test(clean)) return rule.kind;
+  }
+  return '';
+}
+
 async function invokeProviderOnce(provider, chatId, actualPrompt, cfg, opts, onActivity, onEvent) {
   providerActive.set(provider, (providerActive.get(provider) || 0) + 1);
-  try { return await invokeProviderRaw(provider, chatId, actualPrompt, cfg, opts, onActivity, onEvent); }
+  try {
+    const r = await invokeProviderRaw(provider, chatId, actualPrompt, cfg, opts, onActivity, onEvent);
+    if (r && !r.error && !r.stopped && r.text) {
+      const disguisedErr = detectProviderErrorResponse(r.text);
+      if (disguisedErr) {
+        const snippet = String(r.text).replace(/\s+/g, ' ').trim().slice(0, 300);
+        log('provider disguised error:', provider, disguisedErr, snippet.slice(0, 160));
+        return {
+          ...r,
+          error: (PROVIDERS[provider] || provider) + ' (' + disguisedErr + '): ' + snippet,
+          text: '',
+          sessionId: undefined,
+          isError: true,
+          disguisedError: disguisedErr,
+          ...(disguisedErr !== 'blocked_by_filters' ? { rateLimited: true } : {}),
+        };
+      }
+    }
+    return r;
+  }
   finally { providerActive.set(provider, Math.max(0, (providerActive.get(provider) || 1) - 1)); }
 }
 async function invokeProviderRaw(provider, chatId, actualPrompt, cfg, opts, onActivity, onEvent) {
@@ -17613,6 +17664,7 @@ export {
   canDeleteProjectFiles,
   validateGitBranch,
   parseGitHubRepoSpec,
+  detectProviderErrorResponse,
 };
 
 if (env.BRIDGE_IMPORT_ONLY !== '1') {
