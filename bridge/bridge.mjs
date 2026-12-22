@@ -639,10 +639,13 @@ const SANDBOX_STRIP_KEYS = new Set([
   'OPENAI_API_KEY', 'OPENROUTER_API_KEY', 'COMPOSIO_API_KEY', 'GEMINI_API_KEY', 'DEEPSEEK_API_KEY',
 ]);
 const SHARED_WA_STRIP_KEYS = new Set(['WAHA_API_KEY', 'WEBHOOK_HMAC_KEY']);
+// App login secrets never reach any child process (agents don't need them).
+const APP_AUTH_STRIP_KEYS = new Set(['SESSION_SECRET', 'GOOGLE_OAUTH_CLIENT_SECRET', 'ADMIN_PASSWORD']);
 function buildChildEnv(extra, sandboxed, projectEnv) {
   const stripShared = !allowThirdPartySend();
   const out = {};
   for (const [k, v] of Object.entries(env)) {
+    if (APP_AUTH_STRIP_KEYS.has(k)) continue;
     if (sandboxed && SANDBOX_STRIP_KEYS.has(k)) continue;
     if (stripShared && SHARED_WA_STRIP_KEYS.has(k)) continue;
     out[k] = v;
@@ -6291,6 +6294,7 @@ const PROJECT_ENV_BLOCKLIST = new Set([
   // Bridge / provider / host internals
   'PORT', 'DATA_DIR', 'CLAUDE_WORKDIR', 'MEMORY_DIR', 'CLAUDE_BIN', 'AGY_BIN', 'OPENCODE_BIN', 'COPILOT_BIN',
   'BRIDGE_ADMIN_TOKEN', 'VAULT_KEY', 'WEBHOOK_HMAC_KEY', 'WAHA_URL', 'WAHA_API_KEY', 'COOLIFY_TOKEN',
+  'SESSION_SECRET', 'GOOGLE_OAUTH_CLIENT_SECRET', 'ADMIN_PASSWORD',
   'ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN', 'DEEPSEEK_ANTHROPIC_URL',
 ]);
 const PROJECT_ENV_BLOCKED_PREFIXES = ['LD_', 'DYLD_', 'BASH_FUNC_', 'BRIDGE_', 'WA_'];
@@ -8830,13 +8834,15 @@ function notifyPush(payload) {
   // No early return on zero Web Push subscriptions: the panel's /api/push/dispatch also mirrors the
   // notification to ntfy (iPhone WebApp deep link via the "Abrir Agent" Shortcut), which has no subscription.
   const target = pushStore.panelPushUrl || env.PANEL_INTERNAL_URL || '';
-  if (!target || !ADMIN_TOKEN) return;
+  // Without the panel (native app talking only to the bridge) the bridge sends Web Push itself.
+  const direct = () => appSendPushToAll(payload || {}).catch((e) => log('web push failed:', e.message));
+  if (!target || !ADMIN_TOKEN) return void direct();
   fetch(target.replace(/\/+(?![\s\S])/, '') + '/api/push/dispatch', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + ADMIN_TOKEN },
     body: JSON.stringify(payload),
     signal: AbortSignal.timeout(8000),
-  }).catch(() => {});
+  }).then((r) => { if (!r.ok) direct(); }).catch(() => direct());
 }
 
 // ---------- optional Telegram channel (pure HTTP long-polling, zero npm deps) ----------
@@ -13735,6 +13741,9 @@ function generateBotAvatar(info = {}) {
 const ADMIN_TOKEN = env.BRIDGE_ADMIN_TOKEN || '';
 const CLAUDE_MODELS = [{ id: 'opus', label: 'Opus' }, { id: 'sonnet', label: 'Sonnet' }, { id: 'haiku', label: 'Haiku' }, { id: 'fable', label: 'Fable' }];
 
+// Set only in-process by the /api layer after a valid app session (never from client input).
+const APP_SESSION_AUTH = Symbol('appSessionAuth');
+
 function adminTokenMatches(tok) {
   if (!ADMIN_TOKEN) return false;
   const got = Buffer.from(String(tok || ''));
@@ -13743,6 +13752,7 @@ function adminTokenMatches(tok) {
 }
 
 function adminAuthorized(req) {
+  if (req && req[APP_SESSION_AUTH] === true) return true;
   return adminTokenMatches(String(req.headers.authorization || '').replace(/^Bearer\s+/i, ''));
 }
 
@@ -14117,7 +14127,7 @@ function attachWaCallsWs(req, socket, head, u) {
     let hasClientIdHeader = false;
     for (let i = 0; i < req.rawHeaders.length; i += 2) {
       const k = req.rawHeaders[i], v = req.rawHeaders[i + 1];
-      if (/^(host|authorization)(?![\s\S])/i.test(k)) continue;
+      if (/^(host|authorization|cookie)(?![\s\S])/i.test(k)) continue;
       if (/^x-client-id(?![\s\S])/i.test(k)) hasClientIdHeader = true;
       hdrs.push(k + ': ' + v);
     }
@@ -17374,6 +17384,664 @@ async function handleAdmin(req, res, u, raw) {
   }
 }
 
+// ---------- App API (/api/*): login for the native Agent Control app, straight on the bridge ----------
+// Google OAuth (authorization code + one-time app code), optional password login, HMAC-signed session
+// ("<expiry>.<b64url who>.<hex hmac>", same format as the panel's acp_session cookie, so a shared
+// SESSION_SECRET keeps panel sessions valid here). Every authenticated /api/* route accepts
+// "Authorization: Bearer <session>" or the acp_session cookie; /api/bridge/<x> runs the /admin/<x>
+// handler in-process. /admin/* itself still demands the BRIDGE_ADMIN_TOKEN. Without SESSION_SECRET the
+// whole /api surface answers 503 (except /api/shortcut, which has its own token).
+const APP_GOOGLE_CLIENT_ID = env.GOOGLE_OAUTH_CLIENT_ID || '';
+const APP_GOOGLE_CLIENT_SECRET = env.GOOGLE_OAUTH_CLIENT_SECRET || '';
+const APP_GOOGLE_TOKEN_URL = env.GOOGLE_OAUTH_TOKEN_URL || 'https://oauth2.googleapis.com/token';
+const APP_ALLOWED_EMAILS = String(env.ALLOWED_AUTH_EMAILS || '').split(/[,;\s]+/).map((e) => e.trim().toLowerCase()).filter(Boolean);
+const APP_SESSION_SECRET = env.SESSION_SECRET || '';
+const APP_PUBLIC_URL = String(env.PUBLIC_URL || '').trim().replace(/\/+(?![\s\S])/, '');
+const APP_ADMIN_PASSWORD = env.ADMIN_PASSWORD || '';
+const APP_REDIRECT_SCHEMES = String(env.APP_REDIRECT_SCHEMES || 'agentcontrol,exp').split(/[,;\s]+/)
+  .map((s) => s.trim().toLowerCase().replace(/:\/*(?![\s\S])/, '')).filter((s) => /^[a-z][a-z0-9+.-]{0,40}(?![\s\S])/.test(s) && !['http', 'https', 'javascript', 'data', 'file', 'vbscript'].includes(s));
+const APP_SESSION_DAYS = Math.min(Math.max(Number(env.APP_SESSION_DAYS) || 14, 1), 90);
+const APP_COOKIE = 'acp_session';
+const APP_CODE_TTL = 2 * 60000;
+const APP_STATE_TTL = 10 * 60000;
+const appStates = new Map(); // state -> { exp, appRedirect }
+const appCodes = new Map(); // one-time code -> { email, name, picture, exp }
+const appAttempts = new Map(); // ip -> { n, until }
+const appGlobalFails = { n: 0, windowStart: 0, until: 0 };
+const APP_REVOKED_FILE = path.join(DATA_DIR, 'app-revoked.json');
+let appRevoked = loadState('app_revoked', APP_REVOKED_FILE, {}); // sha256(token) -> expiry ms
+if (!appRevoked || typeof appRevoked !== 'object' || Array.isArray(appRevoked)) appRevoked = {};
+
+const appAuthOn = () => Boolean(APP_SESSION_SECRET);
+const appGoogleOn = () => Boolean(appAuthOn() && APP_GOOGLE_CLIENT_ID && APP_GOOGLE_CLIENT_SECRET && APP_ALLOWED_EMAILS.length);
+const appPasswordOn = () => Boolean(appAuthOn() && APP_ADMIN_PASSWORD);
+const appB64u = (s) => Buffer.from(s).toString('base64url');
+const appSign = (v) => crypto.createHmac('sha256', APP_SESSION_SECRET).update(v).digest('hex');
+const appSafeEq = (a, b) => {
+  const x = Buffer.from(String(a || '')), y = Buffer.from(String(b || ''));
+  return x.length === y.length && x.length > 0 && crypto.timingSafeEqual(x, y);
+};
+const appTokenHash = (t) => crypto.createHash('sha256').update(String(t)).digest('hex');
+const appSweep = (m, now = Date.now()) => { for (const [k, v] of m) if (((v && v.exp) || 0) < now) m.delete(k); };
+
+function appIssueSession(who, now = Date.now()) {
+  if (!appAuthOn()) throw new Error('SESSION_SECRET não configurado');
+  const exp = String(now + APP_SESSION_DAYS * 86400000);
+  const v = exp + '.' + appB64u(String(who));
+  return v + '.' + appSign(v);
+}
+
+// Returns { email, who, exp } or null. "password" sessions die when ADMIN_PASSWORD is removed;
+// Google sessions die as soon as the address leaves ALLOWED_AUTH_EMAILS.
+function appVerifySession(token, now = Date.now()) {
+  if (!appAuthOn() || !token) return null;
+  const parts = String(token).split('.');
+  if (parts.length !== 3) return null;
+  const [exp, who, mac] = parts;
+  if (!/^\d{10,16}(?![\s\S])/.test(exp) || Number(exp) < now) return null;
+  if (!/^[a-f0-9]{64}(?![\s\S])/.test(mac) || !appSafeEq(mac, appSign(exp + '.' + who))) return null;
+  if (appRevoked[appTokenHash(token)]) return null;
+  let id = '';
+  try { id = Buffer.from(who, 'base64url').toString('utf8').trim().toLowerCase(); } catch { return null; }
+  if (!id) return null;
+  if (id === 'password') return APP_ADMIN_PASSWORD ? { email: null, who: 'password', exp: Number(exp) } : null;
+  if (!APP_ALLOWED_EMAILS.includes(id)) return null;
+  return { email: id, who: id, exp: Number(exp) };
+}
+
+function appRevokeSession(token) {
+  const s = appVerifySession(token);
+  if (!s) return false;
+  const now = Date.now();
+  for (const [k, v] of Object.entries(appRevoked)) if (Number(v) < now) delete appRevoked[k];
+  appRevoked[appTokenHash(token)] = s.exp;
+  saveState('app_revoked', APP_REVOKED_FILE, appRevoked, 0o600);
+  return true;
+}
+
+const appCookies = (req) => {
+  const out = {};
+  for (const c of String(req.headers.cookie || '').split(';')) {
+    const i = c.indexOf('=');
+    if (i > 0) out[c.slice(0, i).trim()] = c.slice(i + 1).trim();
+  }
+  return out;
+};
+
+// Candidate session tokens, in order: Bearer header, acp_session cookie, ?token= (only when allowQuery, used by WebSockets).
+function appTokensOf(req, u, allowQuery = false) {
+  const out = [];
+  const h = String(req.headers.authorization || '');
+  if (/^Bearer\s+/i.test(h)) out.push(h.replace(/^Bearer\s+/i, '').trim());
+  const ck = appCookies(req)[APP_COOKIE];
+  if (ck) out.push(ck);
+  if (allowQuery && u && u.searchParams.get('token')) out.push(u.searchParams.get('token'));
+  return out.filter(Boolean);
+}
+function appSessionOf(req, u, allowQuery = false) {
+  for (const t of appTokensOf(req, u, allowQuery)) {
+    const s = appVerifySession(t);
+    if (s) return { ...s, token: t };
+  }
+  return null;
+}
+
+// app_redirect must be a URI on an allowed custom scheme (agentcontrol://, exp:// for Expo Go dev).
+function appRedirectAllowed(uri) {
+  const s = String(uri || '');
+  if (!s || s.length > 512 || /[\s\u0000-\u001f\u007f\\]/.test(s)) return false;
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(s)) return false;
+  let p;
+  try { p = new URL(s); } catch { return false; }
+  const scheme = p.protocol.replace(/:(?![\s\S])/, '').toLowerCase();
+  if (!APP_REDIRECT_SCHEMES.includes(scheme)) return false;
+  if (p.username || p.password) return false;
+  return true;
+}
+function appRedirectWith(uri, params) {
+  const p = new URL(uri);
+  for (const [k, v] of Object.entries(params)) p.searchParams.set(k, String(v));
+  return p.toString();
+}
+
+function appClientIp(req) {
+  // Behind Coolify's Traefik the socket peer is the proxy; Traefik rewrites X-Forwarded-For for untrusted clients.
+  const xff = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  return (xff || req.socket.remoteAddress || '?').slice(0, 64);
+}
+function appLockedOut(ip, now = Date.now()) {
+  if (appGlobalFails.until > now) return true;
+  const a = appAttempts.get(ip);
+  return Boolean(a && a.until > now);
+}
+function appRecordFailure(ip, now = Date.now()) {
+  const a = appAttempts.get(ip) || { n: 0, until: 0, exp: 0 };
+  a.n += 1;
+  if (a.n >= 5) { a.until = now + 60000; a.n = 0; }
+  a.exp = Math.max(a.until, now + 15 * 60000);
+  appAttempts.set(ip, a);
+  if (appAttempts.size > 5000) appSweep(appAttempts, now);
+  if (now - appGlobalFails.windowStart > 60000) { appGlobalFails.windowStart = now; appGlobalFails.n = 0; }
+  appGlobalFails.n += 1;
+  if (appGlobalFails.n >= 30) { appGlobalFails.until = now + 5 * 60000; appGlobalFails.n = 0; }
+}
+const appRecordSuccess = (ip) => appAttempts.delete(ip);
+
+// Validates the id_token payload returned by Google's token endpoint (fetched server-side over TLS).
+function appCheckGoogleIdToken(idToken, now = Date.now()) {
+  const seg = String(idToken || '').split('.');
+  if (seg.length < 2) throw new Error('Token do Google inválido');
+  let p;
+  try { p = JSON.parse(Buffer.from(seg[1], 'base64url').toString('utf8')); } catch { throw new Error('Token do Google inválido'); }
+  if (p.aud !== APP_GOOGLE_CLIENT_ID || !['accounts.google.com', 'https://accounts.google.com'].includes(p.iss)) throw new Error('Token do Google inválido');
+  if (!Number.isFinite(Number(p.exp)) || Number(p.exp) * 1000 < now - 60000) throw new Error('Token do Google expirado');
+  const email = String(p.email || '').trim().toLowerCase();
+  if (!(p.email_verified === true || p.email_verified === 'true') || !APP_ALLOWED_EMAILS.includes(email)) {
+    throw Object.assign(new Error('Acesso negado para ' + (email || 'esta conta')), { denied: true, email });
+  }
+  return { email, name: String(p.name || '').slice(0, 120), picture: /^https:\/\//i.test(String(p.picture || '')) ? String(p.picture).slice(0, 1000) : '' };
+}
+
+function appNewState(appRedirect, now = Date.now()) {
+  appSweep(appStates, now);
+  if (appStates.size >= 500) throw Object.assign(new Error('Muitos logins pendentes, tente em instantes'), { status: 429 });
+  const state = crypto.randomBytes(18).toString('base64url');
+  appStates.set(state, { exp: now + APP_STATE_TTL, appRedirect });
+  return state;
+}
+function appTakeState(state, now = Date.now()) {
+  const k = String(state || '');
+  const s = appStates.get(k);
+  appStates.delete(k);
+  return s && s.exp >= now ? s : null;
+}
+function appNewCode(user, now = Date.now()) {
+  appSweep(appCodes, now);
+  const code = crypto.randomBytes(24).toString('base64url');
+  appCodes.set(code, { email: user.email, name: user.name || '', picture: user.picture || '', exp: now + APP_CODE_TTL });
+  return code;
+}
+function appTakeCode(code, now = Date.now()) {
+  const k = String(code || '');
+  const c = appCodes.get(k);
+  appCodes.delete(k);
+  return c && c.exp >= now ? c : null;
+}
+
+function appSaveProfile(email, prof) {
+  const key = String(email || '').trim().toLowerCase();
+  if (!key || key === 'password') return;
+  const name = String((prof && prof.name) || '').trim().slice(0, 120);
+  const picture = String((prof && prof.picture) || '').trim().slice(0, 1000);
+  if (!name && !picture) return;
+  settings.userPrefs = settings.userPrefs || {};
+  const cur = Object.assign({}, settings.userPrefs[key] || {});
+  cur.profile = { ...(cur.profile || {}), ...(name ? { name } : {}), ...(picture && /^https?:\/\//i.test(picture) ? { picture } : {}) };
+  settings.userPrefs[key] = cur;
+  saveSettings();
+}
+function appLoadProfile(email) {
+  const key = String(email || '').trim().toLowerCase();
+  const p = (key && settings.userPrefs && settings.userPrefs[key] && settings.userPrefs[key].profile) || {};
+  return { name: String(p.name || ''), picture: String(p.picture || '') };
+}
+
+const APP_DOCK_PAGES = new Set(['command', 'status', 'workflows', 'chat', 'calls', 'bots', 'computer', 'skills', 'board', 'dashboards', 'schedules', 'artifacts', 'memory', 'usage', 'overview', 'providers', 'mcp', 'envs', 'logs', 'search', 'inbox', 'more']);
+function appParseDock(rawDock) {
+  if (rawDock === null || rawDock === undefined) return null;
+  if (!Array.isArray(rawDock) || rawDock.length < 1 || rawDock.length > 5) return undefined;
+  const clean = rawDock.map((x) => String(x || '').trim());
+  if (clean.some((x) => !APP_DOCK_PAGES.has(x)) || new Set(clean).size !== clean.length) return undefined;
+  return clean;
+}
+
+// ---------- native Web Push (VAPID ES256 + RFC 8291 aes128gcm), no npm dependency ----------
+function appGenerateVapidKeys() {
+  const { privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+  const jwk = privateKey.export({ format: 'jwk' });
+  const pub = Buffer.concat([Buffer.from([4]), Buffer.from(jwk.x, 'base64url'), Buffer.from(jwk.y, 'base64url')]);
+  return { publicKey: pub.toString('base64url'), privateKey: jwk.d };
+}
+function appVapidSubject() {
+  const explicit = String(env.VAPID_SUBJECT || '').trim();
+  if (explicit) return explicit;
+  if (APP_ALLOWED_EMAILS.length) return 'mailto:' + APP_ALLOWED_EMAILS[0];
+  if (/^https:\/\//i.test(APP_PUBLIC_URL) && !/^https:\/\/localhost\b/i.test(APP_PUBLIC_URL)) return APP_PUBLIC_URL;
+  return 'https://agent-control.invalid';
+}
+function appEnsureVapid() {
+  if (pushStore.vapid && pushStore.vapid.publicKey && pushStore.vapid.privateKey) return pushStore.vapid;
+  pushStore.vapid = appGenerateVapidKeys();
+  savePushStore();
+  return pushStore.vapid;
+}
+function appVapidAuthorization(endpoint, vapid, subject, now = Date.now()) {
+  const pub = Buffer.from(vapid.publicKey, 'base64url');
+  const key = crypto.createPrivateKey({ format: 'jwk', key: { kty: 'EC', crv: 'P-256', d: Buffer.from(vapid.privateKey, 'base64url').toString('base64url'),
+    x: pub.subarray(1, 33).toString('base64url'), y: pub.subarray(33, 65).toString('base64url') } });
+  const head = appB64u(JSON.stringify({ typ: 'JWT', alg: 'ES256' }));
+  const body = appB64u(JSON.stringify({ aud: new URL(endpoint).origin, exp: Math.floor(now / 1000) + 12 * 3600, sub: subject }));
+  const sig = crypto.sign('sha256', Buffer.from(head + '.' + body), { key, dsaEncoding: 'ieee-p1363' }).toString('base64url');
+  return 'vapid t=' + head + '.' + body + '.' + sig + ', k=' + pub.toString('base64url');
+}
+function appEncryptPush(sub, payload) {
+  const uaPub = Buffer.from(String(sub.keys.p256dh), 'base64url');
+  const authSecret = Buffer.from(String(sub.keys.auth), 'base64url');
+  if (uaPub.length !== 65 || authSecret.length < 16) throw new Error('chaves da inscrição push inválidas');
+  const ecdh = crypto.createECDH('prime256v1');
+  ecdh.generateKeys();
+  const asPub = ecdh.getPublicKey();
+  const shared = ecdh.computeSecret(uaPub);
+  const hmac = (k, d) => crypto.createHmac('sha256', k).update(d).digest();
+  const ikm = hmac(hmac(authSecret, shared), Buffer.concat([Buffer.from('WebPush: info\0'), uaPub, asPub, Buffer.from([1])]));
+  const salt = crypto.randomBytes(16);
+  const prk = hmac(salt, ikm);
+  const cek = hmac(prk, Buffer.concat([Buffer.from('Content-Encoding: aes128gcm\0'), Buffer.from([1])])).subarray(0, 16);
+  const nonce = hmac(prk, Buffer.concat([Buffer.from('Content-Encoding: nonce\0'), Buffer.from([1])])).subarray(0, 12);
+  const c = crypto.createCipheriv('aes-128-gcm', cek, nonce);
+  const ct = Buffer.concat([c.update(Buffer.concat([Buffer.from(String(payload)), Buffer.from([2])])), c.final(), c.getAuthTag()]);
+  const rs = Buffer.alloc(4); rs.writeUInt32BE(4096);
+  return Buffer.concat([salt, rs, Buffer.from([asPub.length]), asPub, ct]);
+}
+async function appSendPushToAll(payload) {
+  const subs = Array.isArray(pushStore.subscriptions) ? pushStore.subscriptions.slice() : [];
+  if (!subs.length) return { sent: 0, failed: 0 };
+  const vapid = appEnsureVapid();
+  const subject = appVapidSubject();
+  const msg = JSON.stringify({ title: payload.title || 'Agent Control', body: payload.body || '', chatId: payload.chatId || '', tag: payload.tag || 'agent-control', url: payload.url || '' });
+  let sent = 0, failed = 0;
+  const gone = new Set();
+  for (const sub of subs) {
+    try {
+      if (!sub || !sub.endpoint || !/^https:\/\//i.test(sub.endpoint) || !sub.keys) throw new Error('inscrição inválida');
+      const r = await fetch(sub.endpoint, {
+        method: 'POST',
+        headers: { TTL: '86400', Urgency: 'normal', 'Content-Encoding': 'aes128gcm', 'Content-Type': 'application/octet-stream',
+          Authorization: appVapidAuthorization(sub.endpoint, vapid, subject) },
+        body: appEncryptPush(sub, msg),
+        signal: AbortSignal.timeout(10000),
+      });
+      if (r.ok) sent += 1;
+      else { failed += 1; if (r.status === 404 || r.status === 410) gone.add(sub.endpoint); }
+    } catch { failed += 1; }
+  }
+  if (gone.size) {
+    pushStore.subscriptions = (pushStore.subscriptions || []).filter((x) => !gone.has(x.endpoint));
+    savePushStore();
+  }
+  return { sent, failed };
+}
+
+// ---------- Coolify (same routes and replies as the panel) ----------
+const APP_COOLIFY_URL = String(env.COOLIFY_URL || '').trim().replace(/\/+(?![\s\S])/, '');
+const APP_COOLIFY_TOKEN = env.COOLIFY_TOKEN || '';
+const APP_COOLIFY_UUID = env.COOLIFY_APP_UUID || '';
+const appCoolifyOn = () => Boolean(APP_COOLIFY_URL && APP_COOLIFY_TOKEN && APP_COOLIFY_UUID);
+async function appCoolify(endpoint, options = {}) {
+  if (!appCoolifyOn()) throw Object.assign(new Error('Integração Coolify não configurada (defina COOLIFY_URL, COOLIFY_TOKEN e COOLIFY_APP_UUID)'), { status: 503 });
+  const r = await fetch(APP_COOLIFY_URL + '/api/v1' + endpoint, {
+    ...options,
+    headers: { Authorization: 'Bearer ' + APP_COOLIFY_TOKEN, 'Content-Type': 'application/json', ...(options.headers || {}) },
+    signal: AbortSignal.timeout(30000),
+  });
+  const text = await r.text();
+  let data = text;
+  try { data = JSON.parse(text); } catch {}
+  if (!r.ok) throw Object.assign(new Error(typeof data === 'object' && data ? (data.message || JSON.stringify(data)) : text), { status: r.status });
+  return data;
+}
+
+// ---------- web chat files with byte ranges and ?as=m4a (Safari/iOS can't play Ogg/WebM) ----------
+const APP_M4A_DIR = path.join(DATA_DIR, 'cache', 'm4a');
+const appM4aJobs = new Map();
+const appNeedsM4a = (name, type) => /\.(ogg|oga|opus|webm)(?![\s\S])/i.test(name) || /audio\/(ogg|opus|webm)/i.test(type || '');
+function appToM4a(file) {
+  const st = fs.statSync(file);
+  const out = path.join(APP_M4A_DIR, crypto.createHash('sha1').update(path.basename(file) + ':' + st.size).digest('hex') + '.m4a');
+  if (fs.existsSync(out)) return Promise.resolve(out);
+  if (appM4aJobs.has(out)) return appM4aJobs.get(out);
+  const job = new Promise((resolve, reject) => {
+    fs.mkdirSync(APP_M4A_DIR, { recursive: true });
+    const tmp = out + '.' + process.pid + '.tmp';
+    const ff = spawn('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-y', '-i', file, '-vn', '-c:a', 'aac', '-b:a', '96k', '-movflags', '+faststart', '-f', 'mp4', tmp], { stdio: ['ignore', 'ignore', 'pipe'] });
+    const timer = setTimeout(() => ff.kill('SIGKILL'), 60000);
+    let errTxt = '';
+    ff.stderr.on('data', (d) => { errTxt += d; });
+    ff.on('error', (e) => { clearTimeout(timer); reject(e); });
+    ff.on('close', (code) => {
+      clearTimeout(timer);
+      if (code !== 0) { fs.rmSync(tmp, { force: true }); return reject(new Error('ffmpeg ' + code + ': ' + errTxt.slice(0, 200))); }
+      fs.renameSync(tmp, out);
+      resolve(out);
+    });
+  }).finally(() => appM4aJobs.delete(out));
+  appM4aJobs.set(out, job);
+  return job;
+}
+async function appServeWebFile(req, res, u, name, sendJson) {
+  const base = path.basename(String(name || ''));
+  let file = path.join(INBOX, base);
+  if (!base.startsWith('web-') || !fs.existsSync(file)) return sendJson(404, { error: 'arquivo não encontrado' });
+  const ext = path.extname(base).toLowerCase();
+  let ctype = FILE_TYPES[ext] || 'application/octet-stream';
+  if (/svg|html/.test(ctype)) ctype = 'text/plain; charset=utf-8';
+  else if (ctype.startsWith('text/') || ctype === 'application/json') ctype += '; charset=utf-8';
+  const dl = u.searchParams.get('download') === '1';
+  if (u.searchParams.get('as') === 'm4a' && !dl && appNeedsM4a(base, ctype)) {
+    try { file = await appToM4a(file); ctype = 'audio/mp4'; } catch (e) { log('m4a transcode failed:', e.message); }
+  }
+  const size = fs.statSync(file).size;
+  const nice = base.replace(/^web-(out-)?[\dTZ-]+-[a-f0-9]{4}_/, '');
+  const hdrs = { 'Content-Type': ctype, 'Accept-Ranges': 'bytes', 'Cache-Control': 'private, max-age=86400', 'X-Content-Type-Options': 'nosniff',
+    ...(dl ? { 'Content-Disposition': "attachment; filename*=UTF-8''" + encodeURIComponent(nice) } : {}) };
+  const m = /^bytes=(\d*)-(\d*)(?![\s\S])/.exec(String(req.headers.range || '').trim());
+  if (!m || (!m[1] && !m[2])) {
+    res.writeHead(200, { ...hdrs, 'Content-Length': size });
+    if (req.method === 'HEAD') return res.end();
+    return fs.createReadStream(file).pipe(res);
+  }
+  const start = m[1] ? Number(m[1]) : Math.max(0, size - Number(m[2]));
+  const end = m[1] && m[2] ? Math.min(Number(m[2]), size - 1) : size - 1;
+  if (start >= size || start > end) { res.writeHead(416, { ...hdrs, 'Content-Range': 'bytes */' + size }); return res.end(); }
+  res.writeHead(206, { ...hdrs, 'Content-Range': 'bytes ' + start + '-' + end + '/' + size, 'Content-Length': end - start + 1 });
+  if (req.method === 'HEAD') return res.end();
+  return fs.createReadStream(file, { start, end }).pipe(res);
+}
+
+// Page preview: the sandboxed iframe (origin "null") can't fetch with the session, so PageData talks to the parent by postMessage.
+const APP_PAGE_DATA_SHIM = '<script>(function(){var n=0,w={};addEventListener("message",function(e){var d=e.data;' +
+  'if(e.source!==parent||!d||d.type!=="pagedata-res"||!w[d.rid])return;var p=w[d.rid];delete w[d.rid];' +
+  'if(d.ok)p[0](d.data);else p[1](new Error(d.error||("HTTP "+d.status)));});' +
+  'function rpc(m,b){return new Promise(function(ok,ko){var rid=++n;w[rid]=[ok,ko];parent.postMessage({type:"pagedata-req",rid:rid,method:m,body:b},"*");});}' +
+  'window.PageData={url:"",get:function(){return rpc("GET")},set:function(d){return rpc("PUT",d||{})},patch:function(d){return rpc("PATCH",d||{})}};})();</script>';
+
+const APP_SECURITY_HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'no-referrer',
+  'Cross-Origin-Resource-Policy': 'same-site',
+  ...(/^https:\/\//i.test(APP_PUBLIC_URL) ? { 'Strict-Transport-Security': 'max-age=31536000' } : {}),
+};
+function appSetCookie(req, res, value, maxAge) {
+  const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  const secure = /^https:\/\//i.test(APP_PUBLIC_URL) || proto === 'https' ? '; Secure' : '';
+  res.setHeader('Set-Cookie', APP_COOKIE + '=' + value + '; Path=/; HttpOnly; SameSite=Lax; Max-Age=' + maxAge + secure);
+}
+function appBaseUrl(req) {
+  if (APP_PUBLIC_URL) return APP_PUBLIC_URL;
+  const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() || 'http';
+  return proto + '://' + String(req.headers['x-forwarded-host'] || req.headers.host || 'localhost').split(',')[0].trim();
+}
+
+// Marks a request as already authenticated by an app session, so adminAuthorized() lets the /admin handlers run it.
+function appAdminRequest(req, newPath, search) {
+  req[APP_SESSION_AUTH] = true;
+  req.url = newPath + (search || '');
+  return new URL(req.url, 'http://local');
+}
+
+async function handleAppApi(req, res, u, raw) {
+  for (const [k, v] of Object.entries(APP_SECURITY_HEADERS)) res.setHeader(k, v);
+  const send = (code, obj) => {
+    res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify(obj));
+  };
+  const redirect = (loc) => { res.writeHead(302, { Location: loc, 'Cache-Control': 'no-store' }); res.end(); };
+  const p = u.pathname;
+  const m = req.method;
+  if (m === 'OPTIONS') return send(405, { error: 'CORS desligado' });
+  if (!appAuthOn()) return send(503, { error: 'Login do app não configurado no bridge (defina SESSION_SECRET)' });
+  let body = {};
+  const jsonBody = () => {
+    if (!raw || !raw.length) return {};
+    try { const b = JSON.parse(raw.toString('utf8')); return b && typeof b === 'object' ? b : {}; } catch { throw Object.assign(new Error('JSON inválido'), { status: 400 }); }
+  };
+  const ip = appClientIp(req);
+
+  try {
+    // ----- Google OAuth -----
+    if (p === '/api/auth/google' && m === 'GET') {
+      if (!appGoogleOn()) return send(503, { error: 'Login com Google não configurado (GOOGLE_OAUTH_CLIENT_ID, GOOGLE_OAUTH_CLIENT_SECRET, ALLOWED_AUTH_EMAILS)' });
+      const appRedirect = String(u.searchParams.get('app_redirect') || '');
+      if (!appRedirectAllowed(appRedirect)) return send(400, { error: 'app_redirect inválido (esquemas aceitos: ' + APP_REDIRECT_SCHEMES.join(', ') + ')' });
+      const state = appNewState(appRedirect);
+      const q = new URLSearchParams({ client_id: APP_GOOGLE_CLIENT_ID, redirect_uri: appBaseUrl(req) + '/api/auth/google/callback', response_type: 'code',
+        scope: 'openid email profile', state, prompt: 'select_account' });
+      if (APP_ALLOWED_EMAILS.length === 1) q.set('login_hint', APP_ALLOWED_EMAILS[0]);
+      return redirect('https://accounts.google.com/o/oauth2/v2/auth?' + q);
+    }
+    if (p === '/api/auth/google/callback' && m === 'GET') {
+      if (!appGoogleOn()) return send(503, { error: 'Login com Google não configurado' });
+      const st = appTakeState(u.searchParams.get('state'));
+      if (!st) return send(400, { error: 'Sessão de login expirada ou inválida, tente de novo' });
+      const fail = (msg) => redirect(appRedirectWith(st.appRedirect, { error: msg }));
+      const gErr = u.searchParams.get('error');
+      if (gErr) return fail(gErr === 'access_denied' ? 'Login cancelado' : String(gErr).slice(0, 100));
+      try {
+        const r = await fetch(APP_GOOGLE_TOKEN_URL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({ code: String(u.searchParams.get('code') || ''), client_id: APP_GOOGLE_CLIENT_ID, client_secret: APP_GOOGLE_CLIENT_SECRET,
+            redirect_uri: appBaseUrl(req) + '/api/auth/google/callback', grant_type: 'authorization_code' }),
+          signal: AbortSignal.timeout(15000),
+        });
+        const tok = await r.json().catch(() => ({}));
+        if (!r.ok || !tok.id_token) throw new Error('Falha ao trocar o código com o Google');
+        const user = appCheckGoogleIdToken(tok.id_token);
+        appSaveProfile(user.email, user);
+        audit({ action: 'app-login', method: 'google', email: user.email });
+        return redirect(appRedirectWith(st.appRedirect, { code: appNewCode(user) }));
+      } catch (e) {
+        if (e.denied) { log('app-auth: Google login denied for', e.email || '(no email)'); audit({ action: 'app-login-denied', method: 'google', email: e.email || '' }); }
+        else log('app-auth: Google callback failed:', e.message);
+        return fail(e.denied ? e.message : 'Falha no login com Google');
+      }
+    }
+    if (p === '/api/auth/exchange' && m === 'POST') {
+      if (appLockedOut(ip)) return send(429, { error: 'Muitas tentativas. Aguarde um minuto.' });
+      body = jsonBody();
+      const c = appTakeCode(body.code);
+      if (!c) { appRecordFailure(ip); return send(401, { error: 'Código de login expirado, entre de novo' }); }
+      if (!APP_ALLOWED_EMAILS.includes(c.email)) return send(401, { error: 'Acesso negado' });
+      appRecordSuccess(ip);
+      const token = appIssueSession(c.email);
+      appSetCookie(req, res, token, APP_SESSION_DAYS * 86400);
+      return send(200, { ok: true, token, email: c.email, name: c.name, picture: c.picture, expiresAt: new Date(appVerifySession(token).exp).toISOString() });
+    }
+
+    // ----- password login (optional) -----
+    if (p === '/api/login' && m === 'POST') {
+      if (appLockedOut(ip)) return send(429, { error: 'Muitas tentativas. Aguarde um minuto.' });
+      if (!appPasswordOn()) return send(503, { error: 'Login por senha desligado (ADMIN_PASSWORD não definido)' });
+      body = jsonBody();
+      if (!appSafeEq(String(body.password || ''), APP_ADMIN_PASSWORD)) {
+        appRecordFailure(ip);
+        audit({ action: 'app-login-failed', method: 'password' });
+        return send(401, { error: 'Senha incorreta' });
+      }
+      appRecordSuccess(ip);
+      audit({ action: 'app-login', method: 'password' });
+      const token = appIssueSession('password');
+      appSetCookie(req, res, token, APP_SESSION_DAYS * 86400);
+      return send(200, { ok: true, token, expiresAt: new Date(appVerifySession(token).exp).toISOString() });
+    }
+    if (p === '/api/logout' && m === 'POST') {
+      for (const t of appTokensOf(req, u)) appRevokeSession(t);
+      appSetCookie(req, res, '', 0);
+      return send(200, { ok: true });
+    }
+    if (p === '/api/me' && m === 'GET') {
+      const s = appSessionOf(req, u);
+      const hasBearer = /^Bearer\s+/i.test(String(req.headers.authorization || ''));
+      if (!s && hasBearer) {
+        return send(401, { ok: false, error: 'Sessão expirada. Entre de novo.', google: appGoogleOn(), password: appPasswordOn(), coolify: appCoolifyOn() });
+      }
+      const prof = s && s.email ? appLoadProfile(s.email) : { name: '', picture: '' };
+      return send(200, { ok: Boolean(s), email: s ? s.email : null, name: prof.name, picture: prof.picture,
+        google: appGoogleOn(), password: appPasswordOn(), coolify: appCoolifyOn(), ...(s ? { expiresAt: new Date(s.exp).toISOString() } : {}) });
+    }
+
+    // ----- everything below needs a session -----
+    const sess = appSessionOf(req, u);
+    if (!sess) return send(401, { error: 'Sessão expirada. Entre de novo.' });
+    const prefUser = String(sess.email || 'password').trim().toLowerCase();
+
+    if (p === '/api/prefs' && m === 'GET') {
+      const dock = appParseDock(settings.userPrefs && settings.userPrefs[prefUser] && settings.userPrefs[prefUser].dock);
+      return send(200, { dock: dock === undefined ? null : dock, synced: true });
+    }
+    if (p === '/api/prefs' && m === 'PUT') {
+      body = jsonBody();
+      if (!('dock' in body)) return send(400, { error: 'Campo dock é obrigatório' });
+      const dock = appParseDock(body.dock);
+      if (dock === undefined) return send(400, { error: 'Escolha entre 1 e 5 páginas válidas e diferentes' });
+      settings.userPrefs = settings.userPrefs || {};
+      const cur = Object.assign({}, settings.userPrefs[prefUser] || {});
+      if (dock === null) delete cur.dock; else cur.dock = dock;
+      if (Object.keys(cur).length) settings.userPrefs[prefUser] = cur; else delete settings.userPrefs[prefUser];
+      saveSettings();
+      return send(200, { ok: true, dock, synced: true });
+    }
+
+    if (p === '/api/push/key' && m === 'GET') {
+      const v = appEnsureVapid();
+      return send(200, { publicKey: v.publicKey, count: (pushStore.subscriptions || []).length });
+    }
+    if (p === '/api/push/subscribe' && m === 'POST') {
+      body = jsonBody();
+      appEnsureVapid();
+      const sub = body.subscription || body;
+      if (!sub || !sub.endpoint || !/^https:\/\//i.test(String(sub.endpoint)) || !sub.keys || !sub.keys.p256dh || !sub.keys.auth) return send(400, { error: 'subscription.endpoint obrigatório' });
+      const clean = { endpoint: String(sub.endpoint).slice(0, 2000), keys: { p256dh: String(sub.keys.p256dh).slice(0, 200), auth: String(sub.keys.auth).slice(0, 100) },
+        ...(sub.expirationTime ? { expirationTime: sub.expirationTime } : {}) };
+      pushStore.subscriptions = (pushStore.subscriptions || []).filter((x) => x.endpoint !== clean.endpoint);
+      pushStore.subscriptions.push({ ...clean, savedAt: new Date().toISOString() });
+      pushStore.subscriptions = pushStore.subscriptions.slice(-30);
+      savePushStore();
+      return send(200, { ok: true, count: pushStore.subscriptions.length });
+    }
+    if (p === '/api/push/unsubscribe' && m === 'POST') {
+      body = jsonBody();
+      const ep = String(body.endpoint || '');
+      pushStore.subscriptions = (pushStore.subscriptions || []).filter((x) => x.endpoint !== ep);
+      savePushStore();
+      return send(200, { ok: true, count: pushStore.subscriptions.length });
+    }
+    if (p === '/api/push/test' && m === 'POST') {
+      body = jsonBody();
+      const rawUrl = typeof body.url === 'string' ? body.url.trim() : '';
+      const safeUrl = (rawUrl.startsWith('/') || rawUrl.startsWith('#')) ? rawUrl.slice(0, 240) : '';
+      return send(200, await appSendPushToAll({ title: 'Agent Control', body: 'Notificações Web Push ativas neste dispositivo!', tag: 'push-test', ...(safeUrl ? { url: safeUrl } : {}) }));
+    }
+
+    const pv = p.match(/^\/api\/page-preview\/([^/]+)(?![\s\S])/);
+    if (pv && m === 'GET') {
+      let id = '';
+      try { id = decodeURIComponent(pv[1]); } catch {}
+      const pg = pages[id];
+      if (!pg) { res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end('Página indisponível'); }
+      let html = injectPageDataHelper(readPageHtml(pg.id), '/api/bridge/pages/' + encodeURIComponent(pg.id) + '/data');
+      const helper = /<script>\(function\(\)\{var U=[\s\S]*?\}\)\(\);<\/script>/;
+      if (helper.test(html)) html = html.replace(helper, (x) => x + APP_PAGE_DATA_SHIM);
+      else if (/<head[^>]*>/i.test(html)) html = html.replace(/<head[^>]*>/i, (x) => x + APP_PAGE_DATA_SHIM);
+      else html = APP_PAGE_DATA_SHIM + html;
+      res.removeHeader('X-Frame-Options'); // shown inside the app's preview frame
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+      return res.end(html);
+    }
+
+    if (p === '/api/reliability' && m === 'GET') {
+      try {
+        if (u.searchParams.get('fresh')) reliabilityInvalidate();
+        const data = reliabilityView({});
+        if (!data || !Array.isArray(data.alerts)) throw new Error('sem dados');
+        return send(200, { ...data, available: true });
+      } catch { return send(200, { available: false, healthy: true, severity: 'ok', alerts: [], snoozed: [] }); }
+    }
+
+    if (p.startsWith('/api/coolify/')) {
+      const sub = p.slice('/api/coolify/'.length);
+      const run = async () => {
+        if (sub === 'status' && m === 'GET') {
+          const d = await appCoolify('/applications/' + APP_COOLIFY_UUID);
+          return { name: d.name, status: d.status, fqdn: d.fqdn, git_repository: d.git_repository, git_branch: d.git_branch, updated_at: d.updated_at };
+        }
+        if (sub === 'envs' && m === 'GET') return (await appCoolify('/applications/' + APP_COOLIFY_UUID + '/envs')).filter((e) => !e.is_preview);
+        if (sub === 'envs' && (m === 'POST' || m === 'PATCH')) {
+          body = jsonBody();
+          const key = body.key;
+          if (m === 'POST' && (!key || !/^[A-Za-z_][A-Za-z0-9_]*(?![\s\S])/.test(key))) throw Object.assign(new Error('Nome inválido'), { status: 400 });
+          if (!key) throw Object.assign(new Error('key é obrigatória'), { status: 400 });
+          audit({ action: 'app-coolify-env-' + (m === 'POST' ? 'create' : 'update'), key: String(key) });
+          return appCoolify('/applications/' + APP_COOLIFY_UUID + '/envs', { method: m, body: JSON.stringify({ key, value: body.value ?? '' }) });
+        }
+        const del = sub.match(/^envs\/([^/]+)(?![\s\S])/);
+        if (del && m === 'DELETE') {
+          audit({ action: 'app-coolify-env-delete', uuid: del[1] });
+          return appCoolify('/applications/' + APP_COOLIFY_UUID + '/envs/' + encodeURIComponent(decodeURIComponent(del[1])), { method: 'DELETE' });
+        }
+        if (sub === 'restart' && m === 'POST') { audit({ action: 'app-coolify-restart' }); return appCoolify('/applications/' + APP_COOLIFY_UUID + '/restart', { method: 'POST' }); }
+        if (sub === 'deploy' && m === 'POST') { audit({ action: 'app-coolify-deploy' }); return appCoolify('/deploy?uuid=' + APP_COOLIFY_UUID, { method: 'POST' }); }
+        if (sub === 'logs' && m === 'GET') return appCoolify('/applications/' + APP_COOLIFY_UUID + '/logs?lines=' + Math.min(Number(u.searchParams.get('lines')) || 200, 2000));
+        throw Object.assign(new Error('rota não encontrada'), { status: 404 });
+      };
+      try { return send(200, await run()); } catch (e) {
+        // A 401/403 from Coolify is not our session expiring: report it as an upstream error so the app does not log out.
+        const st = e.status && (e.status < 500 || e.status === 503) && ![401, 403].includes(e.status) ? e.status : 502;
+        return send(st, { error: e.message });
+      }
+    }
+
+    if (p.startsWith('/api/bridge/')) {
+      const subPath = p.slice('/api/bridge/'.length).replace(/^admin\/wacalls(?=\/|(?![\s\S]))/, 'wacalls');
+      const fm = subPath.match(/^web\/files\/([^/]+)(?![\s\S])/);
+      if (fm && (m === 'GET' || m === 'HEAD')) {
+        let nm = '';
+        try { nm = decodeURIComponent(fm[1]); } catch {}
+        return appServeWebFile(req, res, u, nm, send);
+      }
+      // X-Panel-Url lets the bridge tell the agent the public address of routine webhooks.
+      if (APP_PUBLIC_URL) req.headers['x-panel-url'] = APP_PUBLIC_URL; else delete req.headers['x-panel-url'];
+      delete req.headers.cookie;
+      res.removeHeader('X-Frame-Options');
+      const nu = appAdminRequest(req, '/admin/' + subPath, u.search);
+      return handleAdmin(req, res, nu, raw);
+    }
+
+    return send(404, { error: 'rota não encontrada' });
+  } catch (e) {
+    return send(e && e.status ? e.status : 400, { error: e.message });
+  }
+}
+
+// WebSocket upgrades under /api (and /voice/ws, /wacalls/ws): session (header, cookie or ?token=) then the /admin handler. Local Bridge keeps its own device token.
+const APP_WS_ROUTES = {
+  '/api/bridge/computer/ws': '/admin/computer/ws',
+  '/api/bridge/voice/ws': '/admin/voice/ws',
+  '/api/bridge/wacalls/ws': '/admin/wacalls/ws',
+  '/voice/ws': '/admin/voice/ws',
+  '/wacalls/ws': '/admin/wacalls/ws',
+  '/api/local-bridge/ws': '/admin/local-bridge/ws',
+};
+function appUpgradeRewrite(req, socket) {
+  const u = new URL(req.url || '/', 'http://local');
+  const target = APP_WS_ROUTES[u.pathname];
+  if (!target) return false;
+  if (u.pathname !== '/api/local-bridge/ws') {
+    if (!appAuthOn() || !appSessionOf(req, u, true)) {
+      socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+      socket.destroy();
+      return null;
+    }
+    u.searchParams.delete('token');
+    delete req.headers.cookie;
+    req[APP_SESSION_AUTH] = true;
+  }
+  const qs = u.searchParams.toString();
+  req.url = target + (qs ? '?' + qs : '');
+  return true;
+}
+
 // ---------- HTTP ----------
 const isLocal = (req) => ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress);
 const server = http.createServer((req, res) => {
@@ -17389,6 +18057,7 @@ const server = http.createServer((req, res) => {
     const raw = Buffer.concat(bufs);
     const u = new URL(req.url, 'http://local');
     if (u.pathname.startsWith('/admin/')) return handleAdmin(req, res, u, raw).catch((e) => { log('admin error', e.message); try { res.writeHead(500); res.end(); } catch {} });
+    if (u.pathname.startsWith('/api/') && u.pathname !== '/api/shortcut') return handleAppApi(req, res, u, raw).catch((e) => { log('app api error', e.message); try { res.writeHead(500); res.end(); } catch {} });
     if (u.pathname.startsWith('/hooks/')) return handleHook(req, res, u, raw).catch((e) => { log('hook error', e.message); try { res.writeHead(500); res.end(); } catch {} });
     if (u.pathname === '/slack/events' || u.pathname === '/slack/interactions') return handleSlackWebhook(req, res, u, raw).catch((e) => { log('slack error', e.message); try { res.writeHead(500); res.end(); } catch {} });
     if (u.pathname === '/local-bridge/status' || u.pathname === '/local-bridge/call') {
@@ -17401,7 +18070,7 @@ const server = http.createServer((req, res) => {
       } catch (e) { res.writeHead(400, { 'Content-Type': 'application/json' }); return res.end(JSON.stringify({ error: e.message })); }
     }
     if (u.pathname.startsWith('/p/')) return handlePublicPage(req, res, u, raw).catch((e) => { log('page error', e.message); try { res.writeHead(500); res.end(); } catch {} });
-    if (u.pathname === '/shortcut/ingest' && req.method === 'POST') {
+    if ((u.pathname === '/shortcut/ingest' || u.pathname === '/api/shortcut') && req.method === 'POST') {
       const tok = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim() || String(req.headers['x-shortcut-token'] || '').trim();
       if (!verifyShortcutToken(tok)) { res.writeHead(401, { 'Content-Type': 'application/json' }); return res.end(JSON.stringify({ error: 'token de atalho inválido ou ausente' })); }
       try {
@@ -17860,6 +18529,7 @@ async function notifyStartup() {
 
 // WebSocket proxy for live computer noVNC (/admin/computer/ws), Local Computer Bridge (/admin/local-bridge/ws), Gemini Live Voice (/admin/voice/ws) and WaCalls (/admin/wacalls/ws)
 server.on('upgrade', (req, socket, head) => {
+  if (appUpgradeRewrite(req, socket) === null) return;
   const u = new URL(req.url || '/', 'http://local');
   if (u.pathname === '/admin/local-bridge/ws') {
     return attachLocalBridgeWs(req, socket, head);
@@ -17879,7 +18549,7 @@ server.on('upgrade', (req, socket, head) => {
     const hdrs = ['GET / HTTP/1.1', 'Host: 127.0.0.1:' + COMPUTER_WS_PORT];
     for (let i = 0; i < req.rawHeaders.length; i += 2) {
       const k = req.rawHeaders[i], v = req.rawHeaders[i + 1];
-      if (/^(host|authorization)(?![\s\S])/i.test(k)) continue;
+      if (/^(host|authorization|cookie)(?![\s\S])/i.test(k)) continue;
       hdrs.push(k + ': ' + v);
     }
     upstream.write(hdrs.join('\r\n') + '\r\n\r\n');
@@ -17893,6 +18563,22 @@ server.on('upgrade', (req, socket, head) => {
 });
 
 export {
+  appIssueSession,
+  appVerifySession,
+  appRevokeSession,
+  appSessionOf,
+  appRedirectAllowed,
+  appRedirectWith,
+  appCheckGoogleIdToken,
+  appNewState,
+  appTakeState,
+  appNewCode,
+  appTakeCode,
+  appLockedOut,
+  appRecordFailure,
+  appGenerateVapidKeys,
+  appVapidAuthorization,
+  appEncryptPush,
   computerViewerHtml,
   summarizeCallAndPublish,
   heuristicCallSummary,
