@@ -14,6 +14,8 @@ function bridgeServiceYaml({ isStack = false } = {}) {
   return `  claude-bridge:
     image: node:22-bookworm-slim
     user: root
+    expose:
+      - "3000"
     working_dir: /home/node
     command:
       - sh
