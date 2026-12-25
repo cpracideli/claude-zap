@@ -267,6 +267,8 @@ try {
   check('prefs read case-insensitive', pRead.status === 200 && JSON.stringify(pRead.body.dock) === JSON.stringify(['chat', 'board', 'more']), pRead);
   const pOther = await api('GET', '/prefs/' + encodeURIComponent('other@example.com'));
   check('prefs isolated per user', pOther.status === 200 && !pOther.body.dock, pOther);
+  const pApp = await api('PUT', '/prefs/' + encodeURIComponent('app@example.com'), { dock: ['chat', 'hoje', 'projects', 'more'] });
+  check('prefs accepts app tabs hoje/projects', pApp.status === 200 && JSON.stringify(pApp.body.dock) === JSON.stringify(['chat', 'hoje', 'projects', 'more']), pApp);
   const pReset = await api('PUT', '/prefs/' + encodeURIComponent('caio@example.com'), { dock: null });
   check('prefs restores default', pReset.status === 200 && !pReset.body.dock, pReset);
 

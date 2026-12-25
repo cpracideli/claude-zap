@@ -390,6 +390,12 @@ try {
   const pGet = await fetch(base + '/api/prefs', { headers: { Authorization: 'Bearer ' + googleToken } }).then((r) => r.json());
   check('PUT/GET /api/prefs persists per-user dock', pPut.status === 200 && pPutJ.ok === true && JSON.stringify(pGet.dock) === JSON.stringify(['chat', 'bots', 'board']), { pPutJ, pGet });
 
+  for (const dock of [['chat', 'hoje', 'board', 'more'], ['chat', 'projects', 'more']]) {
+    const put = await fetch(base + '/api/prefs', { method: 'PUT', headers: { Authorization: 'Bearer ' + googleToken, 'Content-Type': 'application/json' }, body: JSON.stringify({ dock }) });
+    const got = await fetch(base + '/api/prefs', { headers: { Authorization: 'Bearer ' + googleToken } }).then((r) => r.json());
+    check('PUT/GET /api/prefs accepts app dock ' + dock.join(','), put.status === 200 && JSON.stringify(got.dock) === JSON.stringify(dock), got);
+  }
+
   // /api/push/*
   const pushKey = await fetch(base + '/api/push/key', { headers: { Authorization: 'Bearer ' + googleToken } }).then((r) => r.json());
   check('GET /api/push/key returns VAPID publicKey', Boolean(pushKey.publicKey) && pushKey.count === 0, pushKey);
