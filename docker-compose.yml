@@ -17672,7 +17672,7 @@ services:
             return { name: String(p.name || ''), picture: String(p.picture || '') };
           }
 
-          const APP_DOCK_PAGES = new Set(['command', 'status', 'workflows', 'chat', 'calls', 'bots', 'computer', 'skills', 'board', 'dashboards', 'schedules', 'artifacts', 'memory', 'usage', 'overview', 'providers', 'mcp', 'envs', 'logs', 'search', 'inbox', 'more']);
+          const APP_DOCK_PAGES = new Set(['command', 'hoje', 'projects', 'status', 'workflows', 'chat', 'calls', 'bots', 'computer', 'skills', 'board', 'dashboards', 'schedules', 'artifacts', 'memory', 'usage', 'overview', 'providers', 'mcp', 'envs', 'logs', 'search', 'inbox', 'more']);
           function appParseDock(rawDock) {
             if (rawDock === null || rawDock === undefined) return null;
             if (!Array.isArray(rawDock) || rawDock.length < 1 || rawDock.length > 5) return undefined;
